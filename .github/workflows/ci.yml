@@ -112,7 +112,9 @@ jobs:
       - name: Subir stack completo
         working-directory: workspace/finance-control-infra
         env:
+          ASPNETCORE_ENVIRONMENT: Testing
           BFF_AUTH_SENSITIVE_PERMIT_LIMIT: 1000
+          BFF_AUTH_REFRESH_PERMIT_LIMIT: 1000
         run: docker compose --env-file .env.example up --build --detach --wait
 
       - name: Validar endpoints públicos
