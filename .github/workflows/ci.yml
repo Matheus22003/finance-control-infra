@@ -109,6 +109,13 @@ jobs:
           docker compose --env-file .env.observability.example -f compose.observability.yml config --quiet
           docker compose --env-file .env.observability.example -f compose.observability.yml --profile agent config --quiet
 
+      - name: Verificar backup e integridade de restore sem banco
+        working-directory: workspace/finance-control-infra
+        run: |
+          python3 deploy/zimaos/test-sanitize-neon-restore.py
+          python3 deploy/zimaos/test-verify-neon-restore.py
+          python3 deploy/zimaos/test-database-retention.py
+
       - name: Subir stack completo
         working-directory: workspace/finance-control-infra
         env:

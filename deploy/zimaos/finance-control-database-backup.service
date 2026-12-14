@@ -1,0 +1,15 @@
+[Unit]
+Description=Finance Control six-hour database backup and isolated restore
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/DATA/AppData/finance-control
+ExecStart=/usr/bin/python3 /DATA/AppData/finance-control/deploy/zimaos/database-backup.py
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=20min

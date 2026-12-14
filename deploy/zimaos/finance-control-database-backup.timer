@@ -1,0 +1,11 @@
+[Unit]
+Description=Finance Control database recovery snapshots every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:15:00 UTC
+RandomizedDelaySec=120
+Persistent=true
+Unit=finance-control-database-backup.service
+
+[Install]
+WantedBy=timers.target
