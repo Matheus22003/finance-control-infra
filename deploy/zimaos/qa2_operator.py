@@ -28,6 +28,12 @@ class OperationFailure(Refused):
         self.phase, self.first, self.close_failed = phase, first, close_failed
 
 
+class ClosureFailure(Refused):
+    def __init__(self, failures):
+        super().__init__('close-failed:' + ','.join(step for step, _ in failures))
+        self.first = failures[0][1]
+
+
 def require(condition, reason):
     if not condition:
         raise Refused(reason)
@@ -211,8 +217,8 @@ def close(runtime, plan, directory, topology, *, recovering=False):
     def check(step, action):
         try:
             action()
-        except BaseException:
-            failures.append(step)
+        except BaseException as error:
+            failures.append((step, error))
 
     revocation = directory / (plan.operation.hex + '.revoked')
     def revoke():
@@ -245,4 +251,5 @@ def close(runtime, plan, directory, topology, *, recovering=False):
     check('return', lambda: runtime.apply_bff(plan.prior, False))
     check('return-proof', lambda: require(runtime.topology() == topology and runtime.normal_health(),
                                            'return-unproven'))
-    require(not failures, 'close-failed:' + ','.join(failures))
+    if failures:
+        raise ClosureFailure(failures) from None

@@ -445,24 +445,36 @@ def integrated(bff, prior, scenario):
                 '{{index .Config.Labels "com.docker.compose.oneoff"}}', cid.decode()).strip().lower() == b'false']
             require(len(server_ids) == 1 and docker('inspect', '--format', '{{.State.Running}}', server_ids[0].decode()).strip() == b'false' and
                     journal.stat().st_ino == initial_inode, 'cli-exclusive-journal-not-observed')
+            uncertain_journal = journal.read_bytes()
+            require(bool(json.loads(uncertain_journal)['Entries']), 'durable-admission-missing')
             proc.send_signal(signal.SIGKILL)
             proc.wait(timeout=10)
             require(proc.returncode == -signal.SIGKILL and (PROFILE / 'recovery.json').is_file(), 'abrupt-loss-not-observed')
-            operator('--recover')
-            operator('--recover')
+            uncertain = 'operator phase=recover first=dispatch-delivery-uncertain close_failed=true'
+            operator('--recover', expected=uncertain)
+            operator('--recover', expected=uncertain)
+            operator(expected='operator phase=preflight first=recovery-required close_failed=false')
             require(not docker('ps', '-a', '--filter', 'name=^/' + CLI + '$', '--format', '{{.ID}}').strip(), 'residual-cli-remains')
-            require(not list((work / 'mail/accepted').iterdir()) and not marker('ready').exists(), 'submission-replayed')
+            require(not list((work / 'mail/accepted').iterdir()) and not marker('ready').exists() and
+                    journal.read_bytes() == uncertain_journal, 'uncertain-delivery-evidence-changed')
             require(sql('SELECT count(*) FROM "users" WHERE NOT "EmailConfirmed" AND "Email"=\'qa2@example.com\';') == b'1', 'abrupt-data-preserved')
-            print('PASS SIGKILL with residual CLI, recovery twice, no submission or reissue', flush=True)
+            print('PASS SIGKILL with residual CLI, two containment attempts, no acceptance observed or reissue', flush=True)
         require(journal.stat().st_ino == initial_inode and control.read_bytes() == baseline_control and
                 ids('edge', 'postgres', 'finance-service', 'debt-service', 'mail') == deps and
                 marker('spent').is_file() and marker('revoked').is_file() and not (approval / 'approval.json').exists() and
-                not (PROFILE / 'recovery.json').exists() and sql('SELECT id FROM qa2_fixture_sentinel;') == b'42', 'selective-return-invariants')
+                (PROFILE / 'recovery.json').exists() == (scenario == 'abrupt') and
+                sql('SELECT id FROM qa2_fixture_sentinel;') == b'42', 'selective-return-invariants')
         live = docker('inspect', '--format', '{{.Config.Image}}', ids('bff')[0].decode()).decode().strip()
         require(live == refs['prior'] and request('GET', SITE)[0] in (401, 404) and request('GET', '/health')[0] == 200,
                 'prior-image-and-closed-gate')
         session(account_password)
         print('PASS selective return, preserved state, login, refresh and logout', flush=True)
+        if scenario == 'abrupt':
+            from qa2_runtime import loopback
+            status = loopback(int(docker('inspect', '--format', '{{.State.Pid}}', ids('bff')[0].decode())))
+            require(status['state'] == 'Pausing' and status['fault'] is None and
+                    status['inFlight'] == 0 and status['unresolved'] > 0, 'dispatch-not-fail-closed')
+            annotation('notice', 'PASS containment; delivery remains uncertain and dispatch blocked')
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()

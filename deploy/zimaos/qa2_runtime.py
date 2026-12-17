@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from qa2_operator import (BFF_REVISION, OperationFailure, Plan, Release, Refused, close, landing_proof, operate,
+from qa2_operator import (BFF_REVISION, ClosureFailure, OperationFailure, Plan, Release, Refused, close, landing_proof, operate,
                           require, sync_dir, updater_lock)
 
 PROFILE = Path('/etc/finance-control/qa2-operator/profile.json')
@@ -393,8 +393,18 @@ class DockerRuntime:
         require(c['Image'] == self.image_ids[phase] and self.execution_identity(c) and self.env_matches(c, enabled) and
                 self.topology() == self.baseline, 'applied-bff-unproven')
         if not enabled:
+            status = self.dispatch_status()
+            if status['unresolved'] > 0 and self.recovery is not None:
+                # Keep the journal and pending record. Crash recovery can return
+                # HTTP service, but cannot resolve a provider's delivery.
+                signal = self.control_signal(self.control.read_bytes())
+                require(status['fault'] is None and status['inFlight'] == 0 and
+                        status['state'] == 'Pausing' and status['generation'] == signal['generation'],
+                        'dispatch-return-unproven')
+                if phase == 'prior' and self.control.read_bytes() != self.original_control:
+                    private_write(self.control, self.original_control)
+                raise Refused('dispatch-delivery-uncertain')
             if self.control.read_bytes() != self.original_control:
-                status = self.dispatch_status()
                 require(status['fault'] is None and status['unresolved'] == 0 and status['inFlight'] == 0,
                         'dispatch-return-unproven')
                 private_write(self.control, self.original_control)
@@ -482,7 +492,7 @@ class DockerRuntime:
                 private_write(self.control, paused)
             finally:
                 self.settle_cli()
-                self.compose('start', 'bff')
+                self.compose('start', '--wait', '--wait-timeout', '40', 'bff', timeout=50)
                 self.drained('Paused', generation)
                 for _ in range(30):
                     if self.normal_health():
@@ -551,7 +561,7 @@ unsafe-bff-config non-bff-config-changed bff-execution-config-changed
 non-qa-environment-changed unexpected-volume-delta seed-binding database-binding
 unprotected-runtime-directory unprotected-profile unprotected-file journal-identity
 dispatch-not-ready dispatch-control-mismatch dispatch-probe-failed dispatch-probe-unavailable
-dispatch-unresolved dispatch-not-drained dispatch-return-unproven docker-action-failed
+dispatch-unresolved dispatch-not-drained dispatch-return-unproven dispatch-delivery-uncertain docker-action-failed
 docker-action-uncertain service-identity applied-bff-unproven topology-diverged
 flag-alone-not-closed upstream-open-unproven intent-expired submission-unproven
 cli-already-present cli-identity cli-operation-mismatch cli-outcome-uncertain
@@ -573,11 +583,14 @@ def diagnostic(error, phase):
     close_failed = False
     if isinstance(error, OperationFailure):
         phase, error, close_failed = error.phase, error.first, error.close_failed
+    is_closure = isinstance(error, ClosureFailure)
+    if is_closure:
+        error, close_failed = error.first, True
     reason = error.args[0] if isinstance(error, Refused) and len(error.args) == 1 else None
     if isinstance(reason, str) and reason.startswith('close-failed:'):
         reason, close_failed = 'closure-unproven', True
     elif not isinstance(reason, str) or reason not in REFUSALS:
-        reason = 'unclassified'
+        reason = 'closure-unproven' if is_closure else 'unclassified'
     phase = phase if phase in PHASES else 'preflight'
     return f'QA2: FAIL phase={phase} first={reason} close_failed={str(close_failed).lower()}'
 
