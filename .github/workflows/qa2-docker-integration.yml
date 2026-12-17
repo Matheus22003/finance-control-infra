@@ -1,0 +1,46 @@
+name: QA2 exact-pair Docker integration
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'deploy/zimaos/*qa2*.py'
+      - '.github/workflows/qa2-docker-integration.yml'
+permissions:
+  contents: read
+jobs:
+  qa2-docker:
+    if: github.event.pull_request.number == 28 && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [normal, abrupt]
+    env:
+      BFF_SHA: a7183d326e9fbe3c40a4fd4a3cdbf74fd124089b
+      PRIOR_SHA: e54b9d17f6f2652c1979080c3300697a5d9ce8b5
+      COMPOSE_DISABLE_ENV_FILE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Matheus22003/finance-control-bff
+          ref: ${{ env.BFF_SHA }}
+          path: bff-exact
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Matheus22003/finance-control-bff
+          ref: ${{ env.PRIOR_SHA }}
+          path: bff-prior
+          persist-credentials: false
+      - name: Build exact images and run real operator scenarios
+        run: |
+          test "$(git -C bff-exact rev-parse HEAD)" = "$BFF_SHA"
+          test "$(git -C bff-prior rev-parse HEAD)" = "$PRIOR_SHA"
+          grep -q 'sdk:10.0.405@sha256:' bff-exact/Dockerfile
+          printf 'Infra %s\nBFF %s\nPrior %s\n' "$(git rev-parse HEAD)" "$BFF_SHA" "$PRIOR_SHA"
+          sudo /usr/bin/python3 -B deploy/zimaos/test_qa2_docker_integration.py "$BFF_SHA" "$PRIOR_SHA" '${{ matrix.scenario }}'
