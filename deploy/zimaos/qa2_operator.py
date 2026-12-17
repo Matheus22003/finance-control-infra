@@ -127,13 +127,15 @@ def marker(path):
         raise Refused('operation-already-used') from None
 
 
-def publish_approval(directory, plan):
+def publish_approval(directory, plan, owner=None):
     data = dict(OperationId=str(plan.operation), ExpiresAt=plan.expires.isoformat(),
                 TargetEmail=plan.target, Origin=plan.origin)
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
         part = Path(handle.name)
         try:
             handle.write(json.dumps(data).encode('utf-8'))
+            if owner is not None:
+                os.fchown(handle.fileno(), owner, -1)
             handle.flush()
             os.fsync(handle.fileno())
             handle.close()
@@ -164,7 +166,7 @@ def operate(runtime, plan, directory, lock, now):
             runtime.apply_bff(plan.candidate, True)
             require(runtime.topology() == topology, 'topology-diverged')
             require(runtime.observe('closed'), 'flag-alone-not-closed')
-            publish_approval(directory, plan)
+            publish_approval(directory, plan, getattr(runtime, 'approval_uid', None))
             require(runtime.observe('open'), 'upstream-open-unproven')
             require(now() < plan.expires, 'intent-expired')
             marker(directory / (prefix + '.infra-attempt'))
@@ -178,27 +180,42 @@ def operate(runtime, plan, directory, lock, now):
 
 def close(runtime, plan, directory, topology):
     """Close one known operation; caller holds shared updater lock."""
-    revocation = directory / (plan.operation.hex + '.revoked')
-    if not revocation.exists():
+    failures = []
+
+    def check(step, action):
         try:
-            marker(revocation)
-        except Refused:
-            # The BFF may have just created the same tombstone.
-            require(revocation.is_file(), 'revocation-unproven')
+            action()
+        except BaseException:
+            failures.append(step)
+
+    revocation = directory / (plan.operation.hex + '.revoked')
+    def revoke():
+        if not revocation.exists():
+            try:
+                marker(revocation)
+            except Refused:
+                require(revocation.is_file(), 'revocation-unproven')
+        require(revocation.is_file() and not revocation.is_symlink() and
+                revocation.stat().st_size == 1, 'revocation-unproven')
+
     approval = directory / 'approval.json'
-    if approval.exists():
-        with approval.open('rb') as handle:
-            source = handle.read(4097)
-        require(len(source) <= 4096 and
-                json.loads(source)['OperationId'] == str(plan.operation), 'approval-owner-mismatch')
-        approval.unlink()
-        sync_dir(directory)
-    # Check the candidate itself before falling back to an older image that
-    # may return 401 for routes that were never registered.
-    try:
-        require(runtime.observe('closed'), 'upstream-close-unproven')
-        runtime.apply_bff(plan.candidate, False)
-        require(runtime.normal_health() and runtime.observe('disabled'), 'disabled-unproven')
-    finally:
-        runtime.apply_bff(plan.prior, False)
-        require(runtime.topology() == topology and runtime.normal_health(), 'return-unproven')
+    def withdraw():
+        require(not approval.is_symlink(), 'approval-owner-mismatch')
+        if approval.exists():
+            with approval.open('rb') as handle:
+                source = handle.read(4097)
+            require(len(source) <= 4096 and json.loads(source)['OperationId'] ==
+                    str(plan.operation), 'approval-owner-mismatch')
+            approval.unlink()
+            sync_dir(directory)
+
+    check('revocation', revoke)
+    check('approval', withdraw)
+    check('upstream', lambda: require(runtime.observe('closed'), 'upstream-close-unproven'))
+    check('disable', lambda: runtime.apply_bff(plan.candidate, False))
+    check('disabled-proof', lambda: require(runtime.normal_health() and runtime.observe('disabled'),
+                                             'disabled-unproven'))
+    check('return', lambda: runtime.apply_bff(plan.prior, False))
+    check('return-proof', lambda: require(runtime.topology() == topology and runtime.normal_health(),
+                                           'return-unproven'))
+    require(not failures, 'close-failed:' + ','.join(failures))

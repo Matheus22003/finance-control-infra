@@ -3,10 +3,11 @@ import json
 import tempfile
 import unittest
 import uuid
+from unittest.mock import patch
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from qa2_operator import BFF_REVISION, Plan, Refused, Release, landing_proof, operate, preflight, updater_lock
+from qa2_operator import BFF_REVISION, Plan, Refused, Release, close, landing_proof, operate, preflight, updater_lock
 
 
 class Disposable:
@@ -130,6 +131,28 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(landing_proof(200, {**private, 'Content-Type': 'text/html; charset=utf-8',
                         'Content-Security-Policy': "default-src 'none'; script-src 'sha256-test'",
                         'X-QA-Worker-Bypass': 'true'}, 'open'))
+
+    def test_revocation_io_failure_and_foreign_approval_still_disable_and_return(self):
+        other = self.directory / 'approval.json'
+        value = json.dumps({'OperationId': str(uuid.uuid4())})
+        other.write_text(value, encoding='utf-8')
+        spent = self.runtime.marker('spent')
+        spent.write_bytes(b'1')
+        with patch('qa2_operator.marker', side_effect=OSError('private')):
+            with self.assertRaisesRegex(Refused, 'close-failed:revocation,approval'):
+                close(self.runtime, self.plan, self.directory, self.runtime.topology())
+        self.assertEqual(other.read_text(encoding='utf-8'), value)
+        self.assertEqual(spent.read_bytes(), b'1')
+        self.assertEqual(self.runtime.edges, [(self.plan.candidate, False), (self.plan.prior, False)])
+
+    def test_unlink_and_probe_failure_still_disable_and_return(self):
+        from qa2_operator import publish_approval
+        publish_approval(self.directory, self.plan)
+        with patch.object(Path, 'unlink', side_effect=PermissionError('private')):
+            with patch.object(self.runtime, 'observe', side_effect=OSError('private')):
+                with self.assertRaisesRegex(Refused, 'close-failed:approval,upstream,disabled-proof'):
+                    close(self.runtime, self.plan, self.directory, self.runtime.topology())
+        self.assertEqual(self.runtime.edges, [(self.plan.candidate, False), (self.plan.prior, False)])
 
     @unittest.skipUnless(__import__('os').name == 'posix', 'Linux updater lock')
     def test_existing_updater_lock_inode_contends(self):
