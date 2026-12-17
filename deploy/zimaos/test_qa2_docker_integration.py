@@ -7,6 +7,7 @@ import hashlib
 import html
 import http.client
 import http.server
+import io
 import json
 import os
 import re
@@ -154,9 +155,11 @@ def images(work, bff, prior):
     return result
 
 
-def retry(action, label, seconds=45):
+def retry(action, label, seconds=45, *, process=None):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise GateFailure(operator_refusal(process.stderr))
         try:
             value = action()
             if value:
@@ -252,10 +255,14 @@ def session(password):
             'baseline-logout-revocation')
 
 
-def operator(*args, accepted=(0,)):
+def operator(*args, expected=None):
     result = subprocess.run(['/usr/bin/python3', '-E', '-s', str(PROFILE / 'qa2_runtime.py'), *args],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=140, check=False)
-    require(result.returncode in accepted, 'operator-exit-' + str(result.returncode))
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=140, check=False)
+    category = operator_refusal(io.BytesIO(result.stderr))
+    if expected is None:
+        require(result.returncode == 0, category)
+    else:
+        require(result.returncode == 1 and category == expected, category)
 
 
 def integrated(bff, prior, scenario):
@@ -388,7 +395,7 @@ def integrated(bff, prior, scenario):
             (PROFILE / name).chmod(0o644)
         with lock.open('rb') as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            operator(accepted=(1,))
+            operator(expected='operator phase=preflight first=updater-busy close_failed=false')
             require(not (PROFILE / 'recovery.json').exists(), 'lock-rejection-has-side-effects')
         print('PASS concurrent lock refuses without side effects', flush=True)
         if scenario == 'abrupt':
@@ -411,11 +418,16 @@ def integrated(bff, prior, scenario):
             require((url.scheme, url.netloc, url.path + '?' + url.query) == ('https', 'localhost:8443', SITE), 'original-invite-shape')
             frag = parse_qs(url.fragment)
             correlation = str(uuid.uuid4())
+            landing_evidence = set()
             def landing():
                 status, headers, _ = request('GET', SITE, headers={'X-Correlation-ID': correlation})
                 h = {k.lower(): v for k, v in headers}
+                evidence = (status, h.get('x-correlation-id') == correlation, h.get('x-qa-worker-bypass') == 'true')
+                if evidence not in landing_evidence:
+                    landing_evidence.add(evidence)
+                    annotation('notice', f'post-transfer GET: status={status} correlated={evidence[1]} bypass={evidence[2]}')
                 return status == 200 and h.get('x-correlation-id') == correlation and h.get('x-qa-worker-bypass') == 'true'
-            retry(landing, 'post-transfer-landing')
+            retry(landing, 'post-transfer-landing', process=proc)
             require(marker('spent').is_file() and journal.stat().st_ino == initial_inode, 'journal-identity-with-submission')
             session(account_password)
             require(request('POST', '/api/v1/auth/qa-access/claim', payload={k: frag[k][0] for k in ('userId', 'token')})[0] == 200,
