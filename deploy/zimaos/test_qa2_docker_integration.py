@@ -77,12 +77,15 @@ def run(*args, data=None, timeout=100, accepted=(0,), label='fixture-command'):
     result = subprocess.run(args, input=data, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=timeout, check=False)
     if result.returncode not in accepted:
-        if label.startswith(('bff-build-', 'fixture-image-pull', 'loopback-registry-')):
+        if label.startswith(('bff-build-', 'fixture-image-pull', 'loopback-registry-', 'prior-compose-start')):
             raw = (result.stdout + result.stderr).lower()
             categories = (b'nu1301', b'nu1004', b'nu1101', b'manifest unknown', b'no space left',
                           b'certificate signed by unknown authority', b'connection refused',
                           b'forbidden', b'too many requests', b'failed to solve', b'no such host',
-                          b'permission denied', b'context deadline exceeded')
+                          b'permission denied', b'context deadline exceeded', b'pool overlaps',
+                          b'invalid endpoint', b'invalid mount', b'is unhealthy', b'exited',
+                          b'no such image', b'port is already allocated', b'not a directory',
+                          b'is invalid', b'network is unreachable')
             hits = [entry.decode() for entry in categories if entry in raw]
             raise GateFailure(label + (': ' + ', '.join(hits) if hits else ''))
         raise GateFailure(label)
@@ -306,7 +309,21 @@ def integrated(bff, prior, scenario):
     proc = None
     try:
         print('START PostgreSQL and prior BFF', flush=True)
-        compose(configs['prior'], 'up', '-d', '--wait', '--wait-timeout', '100', timeout=120, label='prior-compose-start')
+        try:
+            compose(configs['prior'], 'up', '-d', '--wait', '--wait-timeout', '100', timeout=120, label='prior-compose-start')
+        except GateFailure:
+            for name in ('postgres', 'bff', 'mail'):
+                found = ids(name)
+                if len(found) == 1:
+                    status = docker('inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', found[0].decode())
+                    if re.fullmatch(rb'[a-z]+ [0-9]+', status.strip()):
+                        annotation('notice', 'fixture ' + name + ': ' + status.decode().strip())
+                    if name == 'bff':
+                        raw = docker('logs', found[0].decode(), accepted=(0, 1)).lower()
+                        for category in (b'option', b'migration', b'password', b'permission denied', b'connection refused'):
+                            if category in raw:
+                                annotation('notice', 'BFF startup category: ' + category.decode())
+            raise
         retry(lambda: request('GET', '/health')[0] == 200, 'prior-bff-health')
         retry(lambda: (work / 'journal/dispatch-journal.json').exists() or bool(docker('exec', ids('bff')[0].decode(),
             '/bin/bash', '-c', 'exec 3<>/dev/tcp/127.0.0.1/8080; printf "GET /internal/operations/email-dispatch HTTP/1.0\\r\\n\\r\\n" >&3; cat <&3',
