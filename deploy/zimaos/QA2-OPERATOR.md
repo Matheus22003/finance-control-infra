@@ -43,9 +43,29 @@ attempt, closure on the BFF, disabled candidate after restart, old image and
 configuration restored, unchanged dependency containers, healthy BFF and
 normal authenticated session. The unit mocks cannot establish these properties.
 
-SIGTERM/SIGINT and bounded command errors use in-process compensation. An
-untrappable kill, daemon loss or power failure can leave a one-off or paused
-BFF. Do not rerun issuance; reconcile durable markers and reclaim the journal
-under the same lock before restoring the pinned disabled/prior configuration.
-This abrupt-loss recovery and target-specific manifest binding remain release
-gates. A failed proof must remain FAIL even when service restoration succeeds.
+## Recovery only
+
+    /usr/bin/python3 -E -s /etc/finance-control/qa2-operator/qa2_runtime.py --recover
+
+This is the only alternate action. It reuses the exact protected profile and
+config files, ignores the operation expiry, and never issues, rearms or
+publishes an approval. Keep those files unchanged until recovery completes.
+The operator creates a root-only recovery.json before the first mutation,
+using file and directory fsync. The updated auto-update.sh also refuses work
+under its existing lock while this file exists; QA must use that updated script.
+The journal and approval directories must be persistent across host/daemon
+restart. The operation label, image, command, restart policy and mounts must
+match before the recovery runner stops/removes its one-off. It checks the
+journal inode, dependencies and mounts and never removes foreign approvals.
+Pending or incoherent state blocks issuance. Preserve failed recovery records
+and spent/ready/revoked markers. A second recovery with no record or residue
+is a no-op, not proof of a new restore. An authenticated synthetic session must
+be verified by the test harness; the operator's 401 is only an anonymous check.
+
+In the dedicated Linux job, interrupt after stopping BFF, with the one-off
+present and after the prior BFF starts but before final persistence. Restore
+daemon access, run the fixed recovery command twice, and assert no second
+submission, preserved journal and unrelated containers, original control,
+closed gate, and an authenticated synthetic session. Also exercise the same
+lock and rejected mismatched state. Docker and target proofs remain release
+gates; mock tests do not establish them.

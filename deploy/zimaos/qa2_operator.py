@@ -158,9 +158,13 @@ def operate(runtime, plan, directory, lock, now):
     prefix = plan.operation.hex
     approval = directory / 'approval.json'
     with lock:
+        if hasattr(runtime, 'ensure_idle'):
+            runtime.ensure_idle()
         topology = preflight(runtime, plan, now())
         require(not approval.exists() and not any(directory.glob(prefix + '.*')),
                 'operation-already-used')
+        if hasattr(runtime, 'begin_recovery_record'):
+            runtime.begin_recovery_record(plan)
         marker(directory / (prefix + '.infra-intent'))
         try:
             runtime.apply_bff(plan.candidate, True)
@@ -176,9 +180,11 @@ def operate(runtime, plan, directory, lock, now):
             runtime.await_outcome(plan.expires)
         finally:
             close(runtime, plan, directory, topology)
+            if hasattr(runtime, 'finish_recovery_record'):
+                runtime.finish_recovery_record()
 
 
-def close(runtime, plan, directory, topology):
+def close(runtime, plan, directory, topology, *, recovering=False):
     """Close one known operation; caller holds shared updater lock."""
     failures = []
 
@@ -211,7 +217,8 @@ def close(runtime, plan, directory, topology):
 
     check('revocation', revoke)
     check('approval', withdraw)
-    check('upstream', lambda: require(runtime.observe('closed'), 'upstream-close-unproven'))
+    if not recovering:
+        check('upstream', lambda: require(runtime.observe('closed'), 'upstream-close-unproven'))
     check('disable', lambda: runtime.apply_bff(plan.candidate, False))
     check('disabled-proof', lambda: require(runtime.normal_health() and runtime.observe('disabled'),
                                              'disabled-unproven'))

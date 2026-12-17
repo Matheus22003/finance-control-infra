@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from qa2_operator import (Plan, Release, Refused, landing_proof, operate,
+from qa2_operator import (BFF_REVISION, Plan, Release, Refused, close, landing_proof, operate,
                           require, sync_dir, updater_lock)
 
 PROFILE = Path('/etc/finance-control/qa2-operator/profile.json')
@@ -45,14 +45,14 @@ def protected(path):
     return path.read_bytes()
 
 
-def private_write(path, value):
+def private_write(path, value, mode=0o644):
     f = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     tmp = Path(f.name)
     try:
         with f:
             f.write(value)
             if os.name == 'posix':
-                os.fchmod(f.fileno(), 0o644)  # control state, never payloads
+                os.fchmod(f.fileno(), mode)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -97,6 +97,8 @@ class DockerRuntime:
         self.control = Path(profile['control']) / 'control.json'
         self.journal = Path(profile['journal']) / 'dispatch-journal.json'
         self.current = 'prior'
+        self.record_path = PROFILE.parent / 'recovery.json'
+        self.recovery = None
         require(re.fullmatch('[a-z0-9][a-z0-9_-]*', profile['project']), 'invalid-project')
         require(isinstance(self.approval_uid, int) and self.approval_uid > 0, 'invalid-runtime-uid')
 
@@ -112,6 +114,116 @@ class DockerRuntime:
 
     def inspect_container(self, container):
         return json.loads(self.run(['container', 'inspect', container]))[0]
+
+    def ensure_idle(self):
+        require(not os.path.lexists(self.record_path), 'recovery-required')
+
+    def recovery_binding(self, plan):
+        return dict(operation=plan.operation.hex, project=self.p['project'], uid=self.approval_uid,
+                    authorization=str(self.directory), authorization_mount=self.p['authorization_mount'],
+                    control=str(self.control), journal=str(self.journal),
+                    images=[plan.prior.image, plan.candidate.image],
+                    revisions=[plan.prior.revision, plan.candidate.revision],
+                    configs={k: hashlib.sha256(v).hexdigest() for k, v in self.configs.items()})
+
+    def begin_recovery_record(self, plan):
+        self.ensure_idle()
+        original = self.control_signal(self.original_control)
+        self.recovery = dict(version=1, binding=self.recovery_binding(plan),
+                             topology=self.baseline, control=original,
+                             image_ids=[self.image_ids['prior'], self.image_ids['enabled']])
+        self.phase('prepared')
+
+    @staticmethod
+    def control_signal(raw):
+        require(len(raw) <= 1024, 'control-invalid')
+        doc = json.loads(raw)
+        require(set(doc) == {'state', 'generation'} and doc['state'] in ('Running', 'Paused') and
+                str(uuid.UUID(doc['generation'])) == doc['generation'], 'control-invalid')
+        return doc
+
+    def verify_recovery_paths(self):
+        require(self.directory.resolve() == self.directory and self.directory.is_dir() and
+                self.directory.stat().st_uid == self.approval_uid and not self.directory.stat().st_mode & 0o007 and
+                self.control.parent.resolve() == self.control.parent and not self.control.is_symlink() and
+                self.journal.parent.resolve() == self.journal.parent and not self.journal.is_symlink(),
+                'recovery-path-mismatch')
+
+    def phase(self, phase, **fields):
+        if self.recovery is not None:
+            self.recovery.update(phase=phase, **fields)
+            private_write(self.record_path, json.dumps(self.recovery).encode(), 0o600)
+
+    def finish_recovery_record(self):
+        self.phase('restored')  # retain evidence if interrupted before unlink
+        self.record_path.unlink()
+        sync_dir(self.record_path.parent)
+        self.recovery = None
+
+    def recover(self, plan, lock):
+        with lock:
+            if not os.path.lexists(self.record_path):
+                require(self.cli_id() is None and not os.path.lexists(self.directory / 'approval.json'),
+                        'orphan-qa2-state')
+                return False
+            raw = protected(self.record_path)
+            require(len(raw) <= 65536, 'recovery-record-invalid')
+            doc = json.loads(raw)
+            require(doc['version'] == 1 and doc['binding'] == self.recovery_binding(plan) and
+                    plan.candidate.revision == BFF_REVISION and plan.prior.valid() and plan.candidate.valid() and
+                    doc['phase'] in ('prepared', 'enable', 'drain', 'stop', 'cli', 'reclaim',
+                                     'disable', 'return', 'restored'), 'recovery-binding-mismatch')
+            self.verify_recovery_paths()
+            original = self.control_signal(json.dumps(doc['control']).encode())
+            current_control = self.control_signal(self.control.read_bytes())
+            require(original['state'] == 'Running' and (current_control == original or
+                    current_control == {'state': 'Paused', 'generation': doc.get('pause_generation')}),
+                    'foreign-control-state')
+            prior, candidate = self.image(plan.prior), self.image(plan.candidate)
+            require(prior != candidate and doc.get('image_ids') == [prior, candidate], 'recovery-image-mismatch')
+            self.image_ids = {'prior': prior, 'enabled': candidate, 'disabled': candidate}
+            self.prior = plan.prior
+            self.original_control = json.dumps(original).encode()
+            mounts, nets, peers, inode = doc['topology']
+            self.baseline = ([tuple(x) for x in mounts], [tuple(x) for x in nets],
+                             [tuple(x) for x in peers], tuple(inode))
+            require(set(s for s, _ in peers) == {'edge', 'postgres', 'finance-service', 'debt-service'} and
+                    all(self.container(s)['Id'] == cid for s, cid in peers) and
+                    (self.journal.stat().st_dev, self.journal.stat().st_ino) == tuple(inode), 'recovery-topology')
+            for name, network_id in nets:
+                network = json.loads(self.run(['network', 'inspect', network_id]))[0]
+                require(network['Id'] == network_id and network['Name'] == name, 'recovery-network-mismatch')
+            result = self.compose('ps', '--all', '--quiet', 'bff').decode().split()
+            require(not result or (len(result) == 1 and re.fullmatch('[0-9a-f]{64}', result[0])), 'service-identity')
+            if result:
+                active = self.inspect_container(result[0])
+                require(self.execution_identity(active) and active['Image'] in (prior, candidate), 'foreign-bff')
+                self.current = 'prior' if active['Image'] == prior else (
+                    'enabled' if self.env_matches(active, True) else 'disabled')
+                require(self.env_matches(active, self.current == 'enabled') and
+                        self.topology() == self.baseline, 'recovery-topology')
+            require(all(self.database_proof()), 'recovery-schema-or-seed-pending')
+            self.recovery = doc
+            self.validate_markers(plan)
+            self.settle_cli()
+            require(self.cli_id() is None, 'cli-still-owns-journal')
+            close(self, plan, self.directory, self.baseline, recovering=True)
+            self.finish_recovery_record()
+            return True
+
+    def validate_markers(self, plan):
+        prefix = plan.operation.hex
+        present = set()
+        for name, size in (('infra-intent', 1), ('infra-attempt', 1), ('spent', 1), ('ready', 32), ('revoked', 1)):
+            path = self.directory / (prefix + '.' + name)
+            if os.path.lexists(path):
+                info = path.lstat()
+                require(stat.S_ISREG(info.st_mode) and info.st_size == size and
+                        info.st_uid in (0, self.approval_uid), 'recovery-marker-invalid')
+                present.add(name)
+        require(('ready' not in present or 'spent' in present) and
+                ('spent' not in present or 'infra-attempt' in present) and
+                ('infra-attempt' not in present or 'infra-intent' in present), 'recovery-marker-order')
 
     def image(self, release):
         raw = json.loads(self.run(['image', 'inspect', release.image]))[0]
@@ -177,6 +289,7 @@ class DockerRuntime:
                 self.directory.stat().st_mode & 0o700 == 0o700 and
                 not os.path.lexists(self.directory / 'approval.json'), 'authorization-not-closed')
         require(not self.control.is_symlink() and not self.journal.is_symlink(), 'runtime-file-alias')
+        self.control_signal(self.control.read_bytes())
         require(self.journal.is_file() and self.journal.stat().st_uid == self.approval_uid,
                 'journal-identity')
         require(self.cli_id() is None, 'cli-already-present')
@@ -234,7 +347,7 @@ class DockerRuntime:
         require(before['state'] == 'Running' and before['fault'] is None and before['unresolved'] == 0,
                 'dispatch-not-ready')
         self.original_control = self.control.read_bytes()
-        original = json.loads(self.original_control)
+        original = self.control_signal(self.original_control)
         require(original['state'] == 'Running' and before['generation'] == original['generation'],
                 'dispatch-control-mismatch')
         return dict(environment='Production', active=plan.prior, images=(plan.prior, plan.candidate),
@@ -246,6 +359,7 @@ class DockerRuntime:
             self.settle_cli()
         require(self.cli_id() is None, 'cli-still-owns-journal')
         phase = 'enabled' if enabled else ('prior' if release == self.prior else 'disabled')
+        self.phase({'enabled': 'enable', 'prior': 'return', 'disabled': 'disable'}[phase])
         self.current = phase
         self.compose('up', '-d', '--no-deps', '--no-build', '--pull', 'never',
                      '--wait', '--wait-timeout', '90', 'bff', timeout=105)
@@ -284,7 +398,7 @@ class DockerRuntime:
 
     def cli_id(self):
         containers = self.run(['ps', '--all', '--quiet', '--no-trunc', '--filter', 'name=^/'+CLI+'$']).decode().split()
-        require(len(containers) <= 1, 'cli-identity')
+        require(len(containers) <= 1 and all(re.fullmatch('[0-9a-f]{64}', c) for c in containers), 'cli-identity')
         return containers[0] if containers else None
 
     def settle_cli(self):
@@ -299,6 +413,12 @@ class DockerRuntime:
                 c['Image'] == self.image_ids['enabled'] and c['Config']['Cmd'] == ['--provision-qa2'] and
                 c['HostConfig']['RestartPolicy']['Name'] in ('', 'no'),
                 'cli-identity')
+        if self.recovery is not None:
+            require(labels.get('finance-control.qa2-operation') == self.recovery['binding']['operation'] and
+                    ('bind', str(self.journal.parent), JOURNAL, True) in self.mounts(c) and
+                    ('bind', str(self.control.parent), CTL, False) in self.mounts(c) and
+                    ('bind', str(self.directory), self.p['authorization_mount'], True) in self.mounts(c),
+                    'cli-operation-mismatch')
         if c['State']['Running']:
             self.run(['stop', '--time', '10', identity], timeout=20)
         require(not self.inspect_container(identity)['State']['Running'], 'cli-still-running')
@@ -310,16 +430,21 @@ class DockerRuntime:
         require(prior['state'] == 'Running', 'dispatch-not-running')
         generation = str(uuid.uuid4())
         paused = json.dumps(dict(state='Paused', generation=generation)).encode()
+        self.phase('drain', pause_generation=generation)
         try:
             private_write(self.control, paused)
             self.drained('Paused', generation)
             c = self.container()
+            self.phase('stop')
             self.compose('stop', '-t', '30', 'bff', timeout=45)
             require(not self.inspect_container(c['Id'])['State']['Running'], 'server-still-running')
             private_write(self.control, control)
             cli_config = json.loads(self.configs['enabled'])
             cli_config['services']['bff']['restart'] = 'no'
-            self.compose('run', '-d', '--no-deps', '--pull', 'never', '--name', CLI,
+            label = ('finance-control.qa2-operation=' + self.recovery['binding']['operation']
+                     if self.recovery is not None else 'finance-control.qa2-operation=unbound')
+            self.phase('cli')
+            self.compose('run', '-d', '--no-deps', '--pull', 'never', '--label', label, '--name', CLI,
                          'bff', '--provision-qa2', config=json.dumps(cli_config).encode())
             identity = self.cli_id()
             require(identity is not None and self.run(['wait', identity], timeout=60).strip() == b'0',
@@ -327,6 +452,7 @@ class DockerRuntime:
         finally:
             # Prevent CLI admission before attempting to regain sole server ownership.
             try:
+                self.phase('reclaim')
                 private_write(self.control, paused)
             finally:
                 self.settle_cli()
@@ -369,7 +495,8 @@ def request(origin, path, correlation):
 
 
 def main():
-    require(sys.platform == 'linux' and os.geteuid() == 0 and len(sys.argv) == 1, 'operator-identity')
+    require(sys.platform == 'linux' and os.geteuid() == 0 and sys.argv[1:] in ([], ['--recover']),
+            'operator-identity')
     p = json.loads(protected(PROFILE))
     configs = {k: protected(PROFILE.parent / (k+'.json')) for k in ('prior', 'enabled', 'disabled')}
     prior, candidate = (Release(**p[k]) for k in ('prior', 'candidate'))
@@ -380,7 +507,10 @@ def main():
                 dt.datetime.fromisoformat(p['expires']))
     runtime = DockerRuntime(p, configs)
     signal.signal(signal.SIGTERM, lambda *_: interruption())
+    if sys.argv[1:] == ['--recover']:
+        return runtime.recover(plan, updater_lock(APP))
     operate(runtime, plan, runtime.directory, updater_lock(APP), lambda: dt.datetime.now(dt.timezone.utc))
+    return True
 
 
 def interruption():
@@ -389,8 +519,8 @@ def interruption():
 
 if __name__ == '__main__':
     try:
-        main()
+        changed = main()
     except BaseException:
         print('QA2: FAIL; reconcile locally; do not retry emission', file=sys.stderr)
         sys.exit(1)
-    print('QA2: PASS; window closed and selective return verified')
+    print('QA2: PASS; selective return verified' if changed else 'QA2: no pending recovery record')
