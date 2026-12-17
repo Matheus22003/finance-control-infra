@@ -262,7 +262,8 @@ def integrated(bff, prior, scenario):
     baseline_control = control.read_bytes()
     pg_password, account_password = secrets.token_hex(16), 'Qz1!' + secrets.token_hex(16)
     pg = {'image': 'postgres:17.10', 'environment': {'POSTGRES_DB': 'fc_bff', 'POSTGRES_PASSWORD': pg_password},
-          'healthcheck': {'test': ['CMD', 'pg_isready', '-U', 'postgres', '-d', 'fc_bff'], 'interval': '1s'}}
+          'healthcheck': {'test': ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres', '-d', 'fc_bff'],
+                          'interval': '1s', 'retries': 20}}
     stub = {'image': 'python:3.12-slim', 'command': ['python', '-c', 'import time; time.sleep(3600)']}
     mail = {'image': 'python:3.12-slim', 'command': ['python', '/fixture.py', 'smtp'],
             'volumes': [f'{Path(__file__).resolve()}:/fixture.py:ro', f'{work / "mail"}:/mail']}
@@ -312,6 +313,8 @@ def integrated(bff, prior, scenario):
     proc = None
     try:
         print('START PostgreSQL and prior BFF', flush=True)
+        compose(configs['prior'], 'up', '-d', '--wait', '--wait-timeout', '60', 'postgres',
+                timeout=75, label='postgres-tcp-readiness')
         try:
             compose(configs['prior'], 'up', '-d', '--wait', '--wait-timeout', '100', timeout=120, label='prior-compose-start')
         except GateFailure:
