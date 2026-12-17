@@ -62,14 +62,27 @@ def private_write(path, value, mode=0o644):
 
 
 def invoke(args, *, stdin=None, timeout=30, optional=False):
+    action = ({'image': 'image-inspect', 'container': 'container-action', 'network': 'network-inspect',
+               'exec': 'database-read', 'ps': 'container-list', 'wait': 'cli-wait',
+               'stop': 'cli-stop'}.get(args[0], 'docker-action'))
+    if args[0] == 'compose':
+        action = 'compose-' + args[7] if len(args) > 7 and args[7] in ('ps', 'config', 'up', 'stop', 'start', 'run') else 'compose-action'
     try:
         p = subprocess.run([DOCKER, *args], input=stdin, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+                           stderr=subprocess.PIPE, timeout=timeout, check=False,
                            env={'PATH': '/usr/bin:/bin', 'HOME': '/root',
                                 'COMPOSE_DISABLE_ENV_FILE': '1', 'LC_ALL': 'C'})
         if optional and p.returncode == 1:
             return None
-        require(p.returncode == 0, 'docker-action-failed')
+        if p.returncode != 0:
+            output = p.stderr.lower()
+            detail = next((k for needle, k in ((b'requires at least', 'usage'),
+                           (b'no such image', 'image-missing'), (b'permission denied', 'permission'),
+                           (b'no such container', 'container-missing'), (b'authentication failed', 'auth'),
+                           (b'does not exist', 'missing'), (b'cannot connect', 'connection'),
+                           (b'address already in use', 'address-busy'), (b'unknown flag', 'usage'))
+                           if needle in output), 'failed')
+            raise Refused(f'{action}-{detail}')
         return p.stdout
     except (OSError, subprocess.TimeoutExpired):
         raise Refused('docker-action-uncertain') from None
@@ -536,6 +549,12 @@ journal-return-unproven recovery-binding-mismatch recovery-marker-invalid
 recovery-marker-order recovery-topology recovery-path-mismatch recovery-image-mismatch
 recovery-network-mismatch recovery-schema-or-seed-pending foreign-control-state
 operator-interrupted orphan-qa2-state'''.split())
+REFUSALS |= {f'{action}-{detail}'
+             for action in ('image-inspect', 'container-action', 'network-inspect', 'database-read',
+                            'container-list', 'cli-wait', 'cli-stop', 'docker-action', 'compose-action',
+                            'compose-config', 'compose-ps', 'compose-up', 'compose-stop', 'compose-start', 'compose-run')
+             for detail in ('usage', 'image-missing', 'permission', 'container-missing', 'auth', 'missing',
+                            'connection', 'address-busy', 'failed')}
 
 
 def diagnostic(error, phase):
