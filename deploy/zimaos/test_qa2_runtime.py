@@ -8,11 +8,27 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from qa2_operator import BFF_REVISION, Plan, Refused, Release
-from qa2_runtime import DockerRuntime, CLI, SITE
+from qa2_operator import BFF_REVISION, OperationFailure, Plan, Refused, Release
+from qa2_runtime import DockerRuntime, CLI, SITE, MIGRATIONS, diagnostic
 
 
 class AdapterTests(unittest.TestCase):
+    def test_schema_contract_and_strict_equality(self):
+        self.c.p['seed_addresses'] = ['qa@example.invalid']
+        self.c.container = Mock(return_value={'Id': 'fixture'})
+        known = '20260804005104_AddUserProfile'
+        self.assertIn(known, MIGRATIONS)
+        for rows, expected in ((MIGRATIONS, True),
+                               (tuple(x.replace(known, '20260804205104_AddUserProfile') for x in MIGRATIONS), False),
+                               (MIGRATIONS + ('extra',), False)):
+            self.c.run = Mock(return_value=('\n'.join((*rows, '1')) + '\n').encode())
+            self.assertEqual(self.c.database_proof(), (expected, True))
+
+    def test_diagnostic_first_failure_and_redaction(self):
+        self.assertEqual(diagnostic(OperationFailure('probe', Refused('upstream-open-unproven'), True), 'preflight'),
+                         'QA2: FAIL phase=probe first=upstream-open-unproven close_failed=true')
+        self.assertEqual(diagnostic(Refused('not-for-output'), 'preflight'),
+                         'QA2: FAIL phase=preflight first=unclassified close_failed=false')
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

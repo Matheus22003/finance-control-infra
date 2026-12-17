@@ -178,6 +178,27 @@ def request(method, path, *, payload=None, headers=None):
         conn.close()
 
 
+def operator_refusal(stream):
+    from qa2_runtime import PHASES, REFUSALS
+    match = re.fullmatch(rb'QA2: FAIL phase=([a-z-]+) first=([a-z-]+) close_failed=(true|false)\r?\n', stream.read(1024))
+    if match:
+        phase, reason, closed = (v.decode('ascii') for v in match.groups())
+        if phase in PHASES and reason in REFUSALS | {'unclassified', 'closure-unproven'}:
+            return f'operator phase={phase} first={reason} close_failed={closed}'
+    return 'operator-exited-without-safe-diagnostic'
+
+
+def wait_operator(proc, path, label, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise GateFailure(operator_refusal(proc.stderr))
+        if path.exists():
+            return
+        time.sleep(0.25)
+    raise GateFailure(label)
+
+
 def proxy(certkey, crt):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -307,9 +328,10 @@ def integrated(bff, prior, scenario):
                       '-v', 'ON_ERROR_STOP=1', '-d', 'fc_bff', data=query.encode(), label='postgres-fixture-query').strip()
     def call(*args):
         return subprocess.Popen(['/usr/bin/python3', '-E', '-s', str(PROFILE / 'qa2_runtime.py'), *args],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     def finish(proc, label):
-        require(proc.wait(timeout=140) == 0, label)
+        if proc.wait(timeout=140) != 0:
+            raise GateFailure(operator_refusal(proc.stderr))
     proc = None
     try:
         print('START PostgreSQL and prior BFF', flush=True)
@@ -376,14 +398,10 @@ def integrated(bff, prior, scenario):
         proc = call()
         approval = work / 'approval'
         marker = lambda ext: approval / (operation.hex + '.' + ext)
-        def reached(path, label):
-            if not path.exists() and proc.poll() is not None:
-                raise GateFailure('operator exited before ' + label)
-            return path.exists()
-        retry(lambda: reached(marker('infra-attempt'), 'correlated GET / emission attempt'), 'operator-open-timeout', 100)
+        wait_operator(proc, marker('infra-attempt'), 'operator-open-timeout', 100)
         print('PASS operator correlated GET authorized emission', flush=True)
         if scenario == 'normal':
-            retry(lambda: reached(marker('ready'), 'transport submission'), 'single-submission-timeout', 90)
+            wait_operator(proc, marker('ready'), 'single-submission-timeout', 90)
             files = list((work / 'mail/accepted').iterdir())
             require(len(files) == 1, 'single-local-submission')
             msg = email.message_from_bytes(files[0].read_bytes(), policy=email.policy.default)
@@ -407,10 +425,13 @@ def integrated(bff, prior, scenario):
             require(sql('SELECT count(*) FROM "AspNetUsers" WHERE "EmailConfirmed" AND "Email"=\'qa2@fixture.test\';') == b'1', 'normal-consumed-in-postgresql')
             print('PASS exclusive journal handoff, single submission, claim and closure', flush=True)
         else:
-            retry(lambda: reached(work / 'mail/entered', 'pending one-off SMTP'), 'cli-pending-timeout', 90)
+            wait_operator(proc, work / 'mail/entered', 'cli-pending-timeout', 90)
             line = docker('ps', '--filter', 'name=^/' + CLI + '$', '--format', '{{.ID}}')
             require(line.strip() and marker('spent').is_file(), 'residual-cli-not-observed')
-            require(docker('inspect', '--format', '{{.State.Running}}', ids('bff')[0].decode()).strip() == b'false' and
+            server_ids = compose(configs['enabled'], 'ps', '--all', '--quiet', '--no-trunc', 'bff').split()
+            server_ids = [cid for cid in server_ids if docker('inspect', '--format',
+                '{{index .Config.Labels "com.docker.compose.oneoff"}}', cid.decode()).strip().lower() == b'false']
+            require(len(server_ids) == 1 and docker('inspect', '--format', '{{.State.Running}}', server_ids[0].decode()).strip() == b'false' and
                     journal.stat().st_ino == initial_inode, 'cli-exclusive-journal-not-observed')
             proc.send_signal(signal.SIGKILL)
             proc.wait(timeout=10)

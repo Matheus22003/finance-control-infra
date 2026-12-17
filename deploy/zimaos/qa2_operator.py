@@ -22,6 +22,12 @@ class Refused(RuntimeError):
     pass
 
 
+class OperationFailure(Refused):
+    def __init__(self, phase, first, close_failed=False):
+        super().__init__(str(first) if isinstance(first, Refused) else 'operation-failed')
+        self.phase, self.first, self.close_failed = phase, first, close_failed
+
+
 def require(condition, reason):
     if not condition:
         raise Refused(reason)
@@ -166,22 +172,36 @@ def operate(runtime, plan, directory, lock, now):
         if hasattr(runtime, 'begin_recovery_record'):
             runtime.begin_recovery_record(plan)
         marker(directory / (prefix + '.infra-intent'))
+        phase = 'enable'
+        first = None
         try:
             runtime.apply_bff(plan.candidate, True)
             require(runtime.topology() == topology, 'topology-diverged')
             require(runtime.observe('closed'), 'flag-alone-not-closed')
+            phase = 'approval'
             publish_approval(directory, plan, getattr(runtime, 'approval_uid', None))
+            phase = 'probe'
             require(runtime.observe('open'), 'upstream-open-unproven')
             require(now() < plan.expires, 'intent-expired')
+            phase = 'emit'
             marker(directory / (prefix + '.infra-attempt'))
             runtime.emit_once()  # adapter uses only --provision-qa2
             require((directory / (prefix + '.spent')).is_file() and
                     (directory / (prefix + '.ready')).is_file(), 'submission-unproven')
+            phase = 'await'
             runtime.await_outcome(plan.expires)
-        finally:
+        except BaseException as error:
+            first = error
+        try:
             close(runtime, plan, directory, topology)
             if hasattr(runtime, 'finish_recovery_record'):
                 runtime.finish_recovery_record()
+        except BaseException as error:
+            if first is not None:
+                raise OperationFailure(phase, first, True) from None
+            raise OperationFailure('close', error, True) from None
+        if first is not None:
+            raise OperationFailure(phase, first) from None
 
 
 def close(runtime, plan, directory, topology, *, recovering=False):

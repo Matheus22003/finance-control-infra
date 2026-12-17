@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from qa2_operator import (BFF_REVISION, Plan, Release, Refused, close, landing_proof, operate,
+from qa2_operator import (BFF_REVISION, OperationFailure, Plan, Release, Refused, close, landing_proof, operate,
                           require, sync_dir, updater_lock)
 
 PROFILE = Path('/etc/finance-control/qa2-operator/profile.json')
@@ -29,7 +29,7 @@ CTL = '/run/finance-control-email'
 JOURNAL = '/var/lib/finance-control-email'
 SITE = '/api/v1/auth/qa-access?ngsw-bypass=true'
 MIGRATIONS = ('20260801155129_InitialIdentity', '20260803155518_AddUserNotifications',
-              '20260803172403_AddUserSessions', '20260804205104_AddUserProfile',
+              '20260803172403_AddUserSessions', '20260804005104_AddUserProfile',
               '20260810215547_AddNotificationDeduplicationKey', '20260818023224_PersistDataProtectionKeys',
               '20260825231659_AddCompleteNotifications', '20261208012122_AddConfirmationEmailOutbox',
               '20260903023557_AddMobileSessionDeviceBinding', '20261116195853_AddMobilePushDevices')
@@ -340,6 +340,8 @@ class DockerRuntime:
         require(prior != candidate and active['Image'] == prior and self.execution_identity(active) and
                 self.env_matches(active, False), 'active-bff-mismatch')
         schema, seeds = self.database_proof()
+        require(schema, 'schema-mismatch')
+        require(seeds, 'seeds-mismatch')
         self.baseline = self.topology()
         self.image_ids = {'prior': prior, 'enabled': candidate, 'disabled': candidate}
         self.prior = plan.prior
@@ -517,10 +519,42 @@ def interruption():
     raise Refused('operator-interrupted')
 
 
+PHASES = frozenset('preflight enable approval probe emit await close recover'.split())
+REFUSALS = frozenset('''runtime-not-qualified schema-mismatch seeds-mismatch updater-busy
+recovery-required operation-already-used authorization-not-closed required-mount-mismatch
+image-provenance config-digest-mismatch active-bff-mismatch rendered-bff-mismatch
+unsafe-bff-config non-bff-config-changed bff-execution-config-changed
+non-qa-environment-changed unexpected-volume-delta seed-binding database-binding
+unprotected-runtime-directory unprotected-profile unprotected-file journal-identity
+dispatch-not-ready dispatch-control-mismatch dispatch-probe-failed dispatch-probe-unavailable
+dispatch-unresolved dispatch-not-drained dispatch-return-unproven docker-action-failed
+docker-action-uncertain service-identity applied-bff-unproven topology-diverged
+flag-alone-not-closed upstream-open-unproven intent-expired submission-unproven
+cli-already-present cli-identity cli-operation-mismatch cli-outcome-uncertain
+cli-still-owns-journal server-still-running server-restart-unproven server-not-running
+journal-return-unproven recovery-binding-mismatch recovery-marker-invalid
+recovery-marker-order recovery-topology recovery-path-mismatch recovery-image-mismatch
+recovery-network-mismatch recovery-schema-or-seed-pending foreign-control-state
+operator-interrupted orphan-qa2-state'''.split())
+
+
+def diagnostic(error, phase):
+    close_failed = False
+    if isinstance(error, OperationFailure):
+        phase, error, close_failed = error.phase, error.first, error.close_failed
+    reason = error.args[0] if isinstance(error, Refused) and len(error.args) == 1 else None
+    if isinstance(reason, str) and reason.startswith('close-failed:'):
+        reason, close_failed = 'closure-unproven', True
+    elif not isinstance(reason, str) or reason not in REFUSALS:
+        reason = 'unclassified'
+    phase = phase if phase in PHASES else 'preflight'
+    return f'QA2: FAIL phase={phase} first={reason} close_failed={str(close_failed).lower()}'
+
+
 if __name__ == '__main__':
     try:
         changed = main()
-    except BaseException:
-        print('QA2: FAIL; reconcile locally; do not retry emission', file=sys.stderr)
+    except BaseException as error:
+        print(diagnostic(error, 'recover' if sys.argv[1:] == ['--recover'] else 'preflight'), file=sys.stderr)
         sys.exit(1)
     print('QA2: PASS; selective return verified' if changed else 'QA2: no pending recovery record')
