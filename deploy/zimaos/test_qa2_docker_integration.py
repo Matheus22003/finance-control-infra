@@ -64,6 +64,10 @@ class GateFailure(Exception):
     pass
 
 
+def annotation(kind, message):
+    print(f'::{kind}::{message}', flush=True)
+
+
 def require(condition, label):
     if not condition:
         raise GateFailure(label)
@@ -71,8 +75,17 @@ def require(condition, label):
 
 def run(*args, data=None, timeout=100, accepted=(0,), label='fixture-command'):
     result = subprocess.run(args, input=data, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, timeout=timeout, check=False)
-    require(result.returncode in accepted, label)
+                            stderr=subprocess.PIPE, timeout=timeout, check=False)
+    if result.returncode not in accepted:
+        if label.startswith(('bff-build-', 'fixture-image-pull', 'loopback-registry-')):
+            raw = (result.stdout + result.stderr).lower()
+            categories = (b'nu1301', b'nu1004', b'nu1101', b'manifest unknown', b'no space left',
+                          b'certificate signed by unknown authority', b'connection refused',
+                          b'forbidden', b'too many requests', b'failed to solve', b'no such host',
+                          b'permission denied', b'context deadline exceeded')
+            hits = [entry.decode() for entry in categories if entry in raw]
+            raise GateFailure(label + (': ' + ', '.join(hits) if hits else ''))
+        raise GateFailure(label)
     return result.stdout
 
 
@@ -106,7 +119,7 @@ def cert(name, work):
 
 def images(work, bff, prior):
     for image in ('registry:2', 'postgres:17.10', 'python:3.12-slim'):
-        docker('pull', image, timeout=300, label='fixture-image-pull')
+        docker('pull', image, timeout=300, label='fixture-image-pull-' + image)
     for context, sha, tag in (('bff-exact', bff, 'candidate'), ('bff-prior', prior, 'prior')):
         docker('build', '--label', 'org.opencontainers.image.revision=' + sha,
                '-t', 'qa2-fixture:' + tag, context, timeout=400, label='bff-build-' + tag)
@@ -332,7 +345,7 @@ def integrated(bff, prior, scenario):
         marker = lambda ext: approval / (operation.hex + '.' + ext)
         def reached(path, label):
             if not path.exists() and proc.poll() is not None:
-                raise SystemExit('FAIL operator exited before ' + label)
+                raise GateFailure('operator exited before ' + label)
             return path.exists()
         retry(lambda: reached(marker('infra-attempt'), 'correlated GET / emission attempt'), 'operator-open-timeout', 100)
         print('PASS operator correlated GET authorized emission', flush=True)
@@ -399,8 +412,8 @@ if __name__ == '__main__':
         try:
             integrated(*sys.argv[1:])
         except GateFailure as error:
-            print('FAIL ' + str(error), file=sys.stderr)
+            annotation('error', 'FAIL ' + str(error))
             sys.exit(1)
         except Exception as error:
-            print('FAIL fixture exception: ' + type(error).__name__, file=sys.stderr)
+            annotation('error', 'FAIL fixture exception: ' + type(error).__name__)
             sys.exit(1)
