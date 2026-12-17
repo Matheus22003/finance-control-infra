@@ -422,7 +422,7 @@ def integrated(bff, prior, scenario):
                     'single-original-claim')
             finish(proc, 'normal-operator-close')
             require(len(list((work / 'mail/accepted').iterdir())) == 1 and marker('ready').is_file(), 'normal-submission-preserved')
-            require(sql('SELECT count(*) FROM "AspNetUsers" WHERE "EmailConfirmed" AND "Email"=\'qa2@fixture.test\';') == b'1', 'normal-consumed-in-postgresql')
+            require(sql('SELECT count(*) FROM "users" WHERE "EmailConfirmed" AND "Email"=\'qa2@fixture.test\';') == b'1', 'normal-consumed-in-postgresql')
             print('PASS exclusive journal handoff, single submission, claim and closure', flush=True)
         else:
             wait_operator(proc, work / 'mail/entered', 'cli-pending-timeout', 90)
@@ -440,7 +440,7 @@ def integrated(bff, prior, scenario):
             operator('--recover')
             require(not docker('ps', '-a', '--filter', 'name=^/' + CLI + '$', '--format', '{{.ID}}').strip(), 'residual-cli-remains')
             require(not list((work / 'mail/accepted').iterdir()) and not marker('ready').exists(), 'submission-replayed')
-            require(sql('SELECT count(*) FROM "AspNetUsers" WHERE NOT "EmailConfirmed" AND "Email"=\'qa2@fixture.test\';') == b'1', 'abrupt-data-preserved')
+            require(sql('SELECT count(*) FROM "users" WHERE NOT "EmailConfirmed" AND "Email"=\'qa2@fixture.test\';') == b'1', 'abrupt-data-preserved')
             print('PASS SIGKILL with residual CLI, recovery twice, no submission or reissue', flush=True)
         require(journal.stat().st_ino == initial_inode and control.read_bytes() == baseline_control and
                 ids('edge', 'postgres', 'finance-service', 'debt-service', 'mail') == deps and

@@ -120,7 +120,7 @@ class RecoveryTests(unittest.TestCase):
             r.verify_recovery_paths = Mock()
         r.record_path = self.directory / 'recovery.json'
         r.container = Mock(side_effect=lambda s='bff': {'Id': dict(self.peers)[s]} if s != 'bff' else {})
-        r.compose = Mock(return_value=b'a'*64)
+        r.service_ids = Mock(return_value=['a'*64])
         r.inspect_container = Mock(side_effect=lambda _: {'Image': self.active})
         r.execution_identity = Mock(return_value=True)
         r.env_matches = Mock(side_effect=lambda c, enabled: enabled == (self.active == 'candidate-id'))

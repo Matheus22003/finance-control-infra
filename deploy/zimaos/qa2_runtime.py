@@ -121,9 +121,15 @@ class DockerRuntime:
                         timeout=timeout)
 
     def container(self, service='bff'):
-        result = self.compose('ps', '--all', '--quiet', service).decode().split()
+        result = self.service_ids(service)
         require(len(result) == 1 and re.fullmatch('[0-9a-f]{64}', result[0]), 'service-identity')
         return self.inspect_container(result[0])
+
+    def service_ids(self, service):
+        return self.run(['ps', '--all', '--quiet', '--no-trunc', '--filter',
+                         'label=com.docker.compose.project=' + self.p['project'], '--filter',
+                         'label=com.docker.compose.service=' + service, '--filter',
+                         'label=com.docker.compose.oneoff=False']).decode().split()
 
     def inspect_container(self, container):
         return json.loads(self.run(['container', 'inspect', container]))[0]
@@ -206,7 +212,7 @@ class DockerRuntime:
             for name, network_id in nets:
                 network = json.loads(self.run(['network', 'inspect', network_id]))[0]
                 require(network['Id'] == network_id and network['Name'] == name, 'recovery-network-mismatch')
-            result = self.compose('ps', '--all', '--quiet', 'bff').decode().split()
+            result = self.service_ids('bff')
             require(not result or (len(result) == 1 and re.fullmatch('[0-9a-f]{64}', result[0])), 'service-identity')
             if result:
                 active = self.inspect_container(result[0])
@@ -287,7 +293,7 @@ class DockerRuntime:
                 len(set(seeds)) == len(seeds), 'seed-binding')
         expr = ["convert_from(decode('%s','hex'),'UTF8')" % x.encode().hex() for x in seeds]
         sql = ('BEGIN READ ONLY; SELECT "MigrationId" FROM "__EFMigrationsHistory"; '
-               'SELECT count(*) FROM "AspNetUsers" WHERE "Email" IN (' + ','.join(expr) + '); ROLLBACK;')
+               'SELECT count(*) FROM "users" WHERE "Email" IN (' + ','.join(expr) + '); ROLLBACK;')
         pg = self.container('postgres')
         lines = self.run(['exec', '-i', '-u', 'postgres', pg['Id'], 'psql', '-X', '-qAt',
                           '-v', 'ON_ERROR_STOP=1', '-d', 'fc_bff'], stdin=sql.encode()).decode().splitlines()
