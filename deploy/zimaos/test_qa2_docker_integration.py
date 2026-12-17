@@ -267,6 +267,7 @@ def integrated(bff, prior, scenario):
     mail = {'image': 'python:3.12-slim', 'command': ['python', '/fixture.py', 'smtp'],
             'volumes': [f'{Path(__file__).resolve()}:/fixture.py:ro', f'{work / "mail"}:/mail']}
     env = {'ASPNETCORE_ENVIRONMENT': 'Production', 'Jwt__Key': secrets.token_hex(32),
+           'Cors__AllowedOrigin': ORIGIN, 'Email__FrontendBaseUrl': ORIGIN,
            'ConnectionStrings__BffDatabase': 'Host=postgres;Database=fc_bff;Username=postgres;Password=' + pg_password,
            'DemoUser__Email': 'baseline@fixture.test', 'DemoUser__Password': account_password,
            'Email__Provider': 'Smtp', 'Email__Host': 'mail', 'Email__Port': '1025', 'Email__Security': 'None',
@@ -284,6 +285,8 @@ def integrated(bff, prior, scenario):
                        'healthcheck': {'test': ['CMD', '/bin/bash', '-c', 'exec 3<>/dev/tcp/127.0.0.1/8080'], 'interval': '1s'},
                        'volumes': [bind('control', '/run/finance-control-email', True), bind('journal', '/var/lib/finance-control-email')],
                        'environment': {**env, 'QaProvisioning__Enabled': str(mode == 'enabled').lower()}}
+        if mode == 'prior' and scenario == 'candidate-session':
+            bff_service['image'] = refs['candidate']
         if mode != 'prior':
             bff_service['volumes'].append(bind('approval', '/var/lib/finance-control-qa2'))
         if mode == 'enabled':
@@ -319,8 +322,12 @@ def integrated(bff, prior, scenario):
                     if re.fullmatch(rb'[a-z]+ [0-9]+', status.strip()):
                         annotation('notice', 'fixture ' + name + ': ' + status.decode().strip())
                     if name == 'bff':
-                        raw = docker('logs', found[0].decode(), accepted=(0, 1)).lower()
-                        for category in (b'option', b'migration', b'password', b'permission denied', b'connection refused'):
+                        raw = subprocess.run([DOCKER, 'logs', found[0].decode()], stdout=subprocess.PIPE,
+                                             stderr=subprocess.STDOUT, timeout=10, check=False).stdout.lower()
+                        for category in (b'optionsvalidationexception', b'invalidoperationexception',
+                                         b'unhandled exception', b'failed to create coreclr',
+                                         b'migration', b'password', b'permission denied', b'connection refused',
+                                         b'could not load file or assembly', b'icu', b'hostpolicy', b'segmentation fault'):
                             if category in raw:
                                 annotation('notice', 'BFF startup category: ' + category.decode())
             raise
@@ -335,6 +342,12 @@ def integrated(bff, prior, scenario):
         sql('CREATE TABLE qa2_fixture_sentinel (id integer PRIMARY KEY); INSERT INTO qa2_fixture_sentinel VALUES (42);')
         session(account_password)
         print('PASS prior login, refresh, logout', flush=True)
+        if scenario == 'candidate-session':
+            compose(configs['prior'], 'restart', 'bff', label='candidate-session-restart')
+            retry(lambda: request('GET', '/health')[0] == 200, 'candidate-restart-health')
+            session(account_password)
+            annotation('notice', 'PASS candidate standalone Production session after restart; no operator exercised')
+            return
         state = dict(project=PROJECT, uid=UID, authorization=str(work / 'approval'),
                      authorization_mount='/var/lib/finance-control-qa2', control=str(work / 'control'), journal=str(work / 'journal'),
                      prior=dict(revision=prior, image=refs['prior'], config_sha256=digest('prior')),
