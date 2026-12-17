@@ -147,6 +147,13 @@ class DockerRuntime:
                  env.get('QaProvisioning__PublicBaseUrl'), env.get('QaProvisioning__AuthorizationDirectory')) ==
                  (self.p['target'], self.p['origin'], self.p['authorization_mount'])))
 
+    def execution_identity(self, c):
+        labels = c['Config']['Labels']
+        return (c['Config']['User'].split(':')[0] == str(self.approval_uid) and
+                c['Config']['Entrypoint'] == ['dotnet', 'FinanceControl.Bff.dll'] and
+                labels.get('com.docker.compose.project') == self.p['project'] and
+                labels.get('com.docker.compose.service') == 'bff')
+
     def database_proof(self):
         # Root-owned fixture specifies the seed addresses; pass them as SQL
         # literals generated from hex, never in argv or receipt. SELECT only.
@@ -216,8 +223,9 @@ class DockerRuntime:
                     self.env_matches({'Config': {'Env': [f'{k}={v}' for k, v in effective['environment'].items()]}},
                                      key == 'enabled'), 'rendered-bff-mismatch')
         prior, candidate = self.image(plan.prior), self.image(plan.candidate)
-        require(prior != candidate and self.container()['Image'] == prior and
-                self.env_matches(self.container(), False), 'active-bff-mismatch')
+        active = self.container()
+        require(prior != candidate and active['Image'] == prior and self.execution_identity(active) and
+                self.env_matches(active, False), 'active-bff-mismatch')
         schema, seeds = self.database_proof()
         self.baseline = self.topology()
         self.image_ids = {'prior': prior, 'enabled': candidate, 'disabled': candidate}
@@ -242,7 +250,7 @@ class DockerRuntime:
         self.compose('up', '-d', '--no-deps', '--no-build', '--pull', 'never',
                      '--wait', '--wait-timeout', '90', 'bff', timeout=105)
         c = self.container()
-        require(c['Image'] == self.image_ids[phase] and self.env_matches(c, enabled) and
+        require(c['Image'] == self.image_ids[phase] and self.execution_identity(c) and self.env_matches(c, enabled) and
                 self.topology() == self.baseline, 'applied-bff-unproven')
         if not enabled:
             if self.control.read_bytes() != self.original_control:
@@ -287,7 +295,7 @@ class DockerRuntime:
         labels = c['Config']['Labels']
         require(labels.get('com.docker.compose.project') == self.p['project'] and
                 labels.get('com.docker.compose.oneoff', '').lower() == 'true' and
-                labels.get('com.docker.compose.service') == 'bff' and
+                self.execution_identity(c) and
                 c['Image'] == self.image_ids['enabled'] and c['Config']['Cmd'] == ['--provision-qa2'] and
                 c['HostConfig']['RestartPolicy']['Name'] in ('', 'no'),
                 'cli-identity')
