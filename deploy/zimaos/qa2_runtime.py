@@ -80,7 +80,12 @@ def invoke(args, *, stdin=None, timeout=30, optional=False):
                            (b'no such image', 'image-missing'), (b'permission denied', 'permission'),
                            (b'no such container', 'container-missing'), (b'authentication failed', 'auth'),
                            (b'does not exist', 'missing'), (b'cannot connect', 'connection'),
-                           (b'address already in use', 'address-busy'), (b'unknown flag', 'usage'))
+                           (b'address already in use', 'address-busy'), (b'unknown flag', 'usage'),
+                           (b'pull access denied', 'image-missing'), (b'not found', 'not-found'),
+                           (b'invalid endpoint', 'invalid-network'), (b'no available ipv4', 'invalid-network'),
+                           (b'unhealthy', 'unhealthy'), (b'exited', 'exited'),
+                           (b'invalid mount', 'invalid-mount'), (b'conflict', 'conflict'),
+                           (b'dependency failed', 'dependency'))
                            if needle in output), 'failed')
             raise Refused(f'{action}-{detail}')
         return p.stdout
@@ -560,7 +565,8 @@ REFUSALS |= {f'{action}-{detail}'
                             'container-list', 'cli-wait', 'cli-stop', 'docker-action', 'compose-action',
                             'compose-config', 'compose-ps', 'compose-up', 'compose-stop', 'compose-start', 'compose-run')
              for detail in ('usage', 'image-missing', 'permission', 'container-missing', 'auth', 'missing',
-                            'connection', 'address-busy', 'failed')}
+                            'connection', 'address-busy', 'not-found', 'invalid-network', 'unhealthy',
+                            'exited', 'invalid-mount', 'conflict', 'dependency', 'failed')}
 
 
 def diagnostic(error, phase):
