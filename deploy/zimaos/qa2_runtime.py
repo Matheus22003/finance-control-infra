@@ -492,7 +492,8 @@ class DockerRuntime:
                 private_write(self.control, paused)
             finally:
                 self.settle_cli()
-                self.compose('start', '--wait', '--wait-timeout', '40', 'bff', timeout=50)
+                self.compose('up', '-d', '--no-recreate', '--no-deps', '--no-build', '--pull', 'never',
+                             '--wait', '--wait-timeout', '40', 'bff', timeout=50)
                 self.drained('Paused', generation)
                 for _ in range(30):
                     if self.normal_health():

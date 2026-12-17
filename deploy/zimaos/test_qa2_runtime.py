@@ -60,7 +60,9 @@ class AdapterTests(unittest.TestCase):
         calls = ordered.mock_calls
         names = [call[0] for call in calls]
         compose = [call for call in calls if call[0] == 'compose']
-        self.assertEqual([call.args[0] for call in compose], ['stop', 'run', 'start'])
+        self.assertEqual([call.args[0] for call in compose], ['stop', 'run', 'up'])
+        self.assertEqual(compose[2].args, ('up', '-d', '--no-recreate', '--no-deps', '--no-build',
+                                           '--pull', 'never', '--wait', '--wait-timeout', '40', 'bff'))
         self.assertEqual(compose[0].args[-1], 'bff')
         self.assertEqual(compose[1].args[-4:], ('--name', CLI, 'bff', '--provision-qa2'))
         self.assertEqual(json.loads(compose[1].kwargs['config'])['services']['bff']['restart'], 'no')

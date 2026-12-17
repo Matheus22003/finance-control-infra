@@ -62,6 +62,12 @@ and spent/ready/revoked markers. A second recovery with no record or residue
 is a no-op, not proof of a new restore. An authenticated synthetic session must
 be verified by the test harness; the operator's 401 is only an anonymous check.
 
+If the CLI loses its SMTP result, `--recover` can restore the prior BFF and
+original control while returning `phase=recover first=dispatch-delivery-uncertain
+close_failed=true`. The BFF keeps dispatch in `Pausing` with an unresolved
+journal entry. This is containment, not a completed recovery or proof of
+delivery. Keep the pending record and journal intact. Do not retry emission.
+
 In the dedicated Linux job, interrupt after stopping BFF, with the one-off
 present and after the prior BFF starts but before final persistence. Restore
 daemon access, run the fixed recovery command twice, and assert no second
