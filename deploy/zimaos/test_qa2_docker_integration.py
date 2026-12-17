@@ -49,6 +49,13 @@ def smtp():
                         Path('/mail/entered').touch()
                         time.sleep(90)
                         return
+                    if Path('/mail/gated-accept').exists():
+                        Path('/mail/entered').touch()
+                        deadline = time.monotonic() + 25
+                        while not Path('/mail/release-accept').exists():
+                            if time.monotonic() >= deadline:
+                                return
+                            time.sleep(0.05)
                     with (out / uuid.uuid4().hex).open('xb') as handle:
                         handle.write(message)
                     send(b'250 accepted locally')
@@ -400,6 +407,8 @@ def integrated(bff, prior, scenario):
         print('PASS concurrent lock refuses without side effects', flush=True)
         if scenario == 'abrupt':
             (work / 'mail/hold').touch()
+        elif scenario == 'abrupt-accepted':
+            (work / 'mail/gated-accept').touch()
         (work / 'mail/accepted').mkdir(mode=0o700)
         print('START real operator preflight and correlated GET', flush=True)
         proc = call()
@@ -447,18 +456,42 @@ def integrated(bff, prior, scenario):
                     journal.stat().st_ino == initial_inode, 'cli-exclusive-journal-not-observed')
             uncertain_journal = journal.read_bytes()
             require(bool(json.loads(uncertain_journal)['Entries']), 'durable-admission-missing')
+            if scenario == 'abrupt-accepted':
+                # Stop only the orchestrator, not the CLI. Let the real sender
+                # finish and persist acceptance before killing the orchestrator.
+                proc.send_signal(signal.SIGSTOP)
+                retry(lambda: re.search(r'^State:\s+T\b', Path(f'/proc/{proc.pid}/status').read_text(),
+                                        re.MULTILINE), 'operator-stop-unproven', seconds=5)
+                (work / 'mail/release-accept').touch()
+                wait_operator(proc, marker('ready'), 'known-smtp-acceptance', 25)
+                cli = docker('ps', '-a', '--filter', 'name=^/' + CLI + '$', '--format', '{{.ID}}').strip()
+                require(cli, 'known-outcome-cli-residue-missing')
+                retry(lambda: docker('inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}',
+                                     cli.decode()).strip() == b'exited 0', 'known-outcome-cli-not-settled', seconds=20)
+                require(len(list((work / 'mail/accepted').iterdir())) == 1 and
+                        not json.loads(journal.read_bytes())['Entries'], 'known-outcome-not-durable')
+                known_journal = journal.read_bytes()
             proc.send_signal(signal.SIGKILL)
             proc.wait(timeout=10)
             require(proc.returncode == -signal.SIGKILL and (PROFILE / 'recovery.json').is_file(), 'abrupt-loss-not-observed')
-            uncertain = 'operator phase=recover first=dispatch-delivery-uncertain close_failed=true'
-            operator('--recover', expected=uncertain)
-            operator('--recover', expected=uncertain)
-            operator(expected='operator phase=preflight first=recovery-required close_failed=false')
+            if scenario == 'abrupt':
+                uncertain = 'operator phase=recover first=dispatch-delivery-uncertain close_failed=true'
+                operator('--recover', expected=uncertain)
+                operator('--recover', expected=uncertain)
+                operator(expected='operator phase=preflight first=recovery-required close_failed=false')
+            else:
+                operator('--recover')
+                operator('--recover')
             require(not docker('ps', '-a', '--filter', 'name=^/' + CLI + '$', '--format', '{{.ID}}').strip(), 'residual-cli-remains')
-            require(not list((work / 'mail/accepted').iterdir()) and not marker('ready').exists() and
-                    journal.read_bytes() == uncertain_journal, 'uncertain-delivery-evidence-changed')
+            if scenario == 'abrupt':
+                require(not list((work / 'mail/accepted').iterdir()) and not marker('ready').exists() and
+                        journal.read_bytes() == uncertain_journal, 'uncertain-delivery-evidence-changed')
+            else:
+                require(len(list((work / 'mail/accepted').iterdir())) == 1 and marker('ready').is_file() and
+                        journal.read_bytes() == known_journal, 'known-outcome-replayed-or-changed')
             require(sql('SELECT count(*) FROM "users" WHERE NOT "EmailConfirmed" AND "Email"=\'qa2@example.com\';') == b'1', 'abrupt-data-preserved')
-            print('PASS SIGKILL with residual CLI, two containment attempts, no acceptance observed or reissue', flush=True)
+            if scenario == 'abrupt':
+                print('PASS SIGKILL with residual CLI, two containment attempts, no acceptance observed or reissue', flush=True)
         require(journal.stat().st_ino == initial_inode and control.read_bytes() == baseline_control and
                 ids('edge', 'postgres', 'finance-service', 'debt-service', 'mail') == deps and
                 marker('spent').is_file() and marker('revoked').is_file() and not (approval / 'approval.json').exists() and
@@ -475,6 +508,12 @@ def integrated(bff, prior, scenario):
             require(status['state'] == 'Pausing' and status['fault'] is None and
                     status['inFlight'] == 0 and status['unresolved'] > 0, 'dispatch-not-fail-closed')
             annotation('notice', 'PASS containment; delivery remains uncertain and dispatch blocked')
+        elif scenario == 'abrupt-accepted':
+            from qa2_runtime import loopback
+            status = loopback(int(docker('inspect', '--format', '{{.State.Pid}}', ids('bff')[0].decode())))
+            require(status['state'] == 'Running' and status['fault'] is None and
+                    status['inFlight'] == status['unresolved'] == 0, 'known-dispatch-not-normalized')
+            annotation('notice', 'PASS known SMTP acceptance; two recoveries, no reissue, selective return and session')
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()
