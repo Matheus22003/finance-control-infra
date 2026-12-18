@@ -68,6 +68,67 @@ close_failed=true`. The BFF keeps dispatch in `Pausing` with an unresolved
 journal entry. This is containment, not a completed recovery or proof of
 delivery. Keep the pending record and journal intact. Do not retry emission.
 
+### Resolve one independently confirmed transport acceptance
+
+First run the protected --recover action to contain the failure and revoke the
+invitation. Confirm dispatch-delivery-uncertain; keep the pending record and
+the original journal. Do not write the journal or restore an older copy.
+
+An independent transport witness reads the one pending QA2 delivery's
+`Id`, `Reference` (operation), `Generation` and `QaTransport` from a protected
+read-only snapshot. Query the actual receiving transport, not the BFF's logs:
+
+- SMTP: use the receiving relay's authenticated queue/audit records. Require
+  one durably accepted queue ID for the exact Message-ID
+  `<fcqa2-<admission:N>@finance-control.invalid>` after complete DATA.
+- Brevo: use the authenticated transactional event report (GET
+  `/v3/smtp/statistics/events`), filtered by the exact `fcqa2-<admission:N>`
+  tag and operation time window. Require a positive provider-side event with
+  the exact tag and one unambiguous provider message ID. Do not infer acceptance
+  from the request, missing events, elapsed time or a free-form declaration.
+
+Preserve the source receipt separately under restricted access, hash its exact
+bytes with SHA-256 and use only that hash in the attestation. Do not export
+address, body, invite, credentials, or raw provider results. Acceptance by a
+transport does not prove delivery to the inbox. Missing or ambiguous evidence
+means leave the operation pending. The actual production transport's ability
+to supply this evidence and custody of the witness key are target-only gates.
+
+The independently held signing key must match the P-256 SPKI public key pinned
+in the protected enabled configuration as `QaProvisioning__AcceptancePublicKey`.
+Never place the private key or provider read credentials in the operator,
+Compose, proof, or BFF. The witness signs the ASCII lines below with ECDSA
+P-256/SHA-256, including the final LF:
+
+    FC-QA2-ACCEPTANCE-V1
+    <operation as lowercase N>
+    <admission as lowercase N>
+    <admission generation as lowercase D>
+    <smtp or brevo>
+    fcqa2-<admission as lowercase N>
+    accepted
+    <64 lowercase hex SHA-256>
+
+Stage `<operation:N>.acceptance.json` atomically in the protected authorization
+directory (max 4096 bytes, no symlink, readable by the BFF UID). Use fields
+`Operation`, `Admission`, `Generation` (GUIDs in D format), `Transport`,
+`Correlation`, `Outcome`, `EvidenceSha256` and `Signature` (Base64 of fixed
+64-byte IEEE P1363 `r || s`, not DER). Do not replace an existing authentic
+attestation with newly signed bytes after a partial attempt; retain it and
+the BFF's receipt for retry with the same proof.
+
+    /usr/bin/python3 -E -s /etc/finance-control/qa2-operator/qa2_runtime.py --reconcile
+
+This action reuses the updater lock and exact protected recovery profile, with
+no user-supplied operation ID, proof path or command. It requires a revoked
+and spent operation with no live approval, stops only the BFF, and runs the
+pinned reconciliation command offline on the original paused journal. The BFF
+verifies the signature and admission and fsyncs an audit receipt beside the
+journal before resolving the single entry in the same file. The operator
+restores the prior BFF and original dispatch control, requiring Running with
+zero pending work before clearing recovery. Repeating after success is a
+no-op. No invocation sends mail or rearms approval.
+
 In the dedicated Linux job, interrupt after stopping BFF, with the one-off
 present and after the prior BFF starts but before final persistence. Restore
 daemon access, run the fixed recovery command twice, and assert no second

@@ -184,7 +184,7 @@ class DockerRuntime:
         sync_dir(self.record_path.parent)
         self.recovery = None
 
-    def recover(self, plan, lock):
+    def recover(self, plan, lock, *, reconcile=False):
         with lock:
             if not os.path.lexists(self.record_path):
                 require(self.cli_id() is None and not os.path.lexists(self.directory / 'approval.json'),
@@ -231,9 +231,62 @@ class DockerRuntime:
             self.validate_markers(plan)
             self.settle_cli()
             require(self.cli_id() is None, 'cli-still-owns-journal')
-            close(self, plan, self.directory, self.baseline, recovering=True)
+            first = None
+            if reconcile:
+                try:
+                    self.reconcile_delivery(plan)
+                except BaseException as error:
+                    first = error
+            try:
+                close(self, plan, self.directory, self.baseline, recovering=True)
+            except BaseException:
+                if first is not None:
+                    raise OperationFailure('reconcile', first, True) from None
+                raise
+            if first is not None:
+                raise OperationFailure('reconcile', first) from None
             self.finish_recovery_record()
             return True
+
+    def reconcile_delivery(self, plan):
+        # Recovery must already have closed/revoked this operation. The signed
+        # statement is verified by the pinned offline BFF, not by this wrapper.
+        prefix = plan.operation.hex
+        require(not os.path.lexists(self.directory / 'approval.json') and
+                all((self.directory / (prefix + suffix)).is_file() for suffix in ('.spent', '.revoked')),
+                'reconciliation-not-revoked')
+        proof = self.directory / (prefix + '.acceptance.json')
+        require(proof.is_file() and not proof.is_symlink() and 0 < proof.stat().st_size <= 4096,
+                'acceptance-proof-unavailable')
+        config = json.loads(self.configs['enabled'])
+        bff = config['services']['bff']
+        key = bff['environment'].get('QaProvisioning__AcceptancePublicKey')
+        require(isinstance(key, str) and re.fullmatch(r'[A-Za-z0-9+/]{100,180}={0,2}', key),
+                'acceptance-key-unconfigured')
+        for prop in ('networks', 'depends_on', 'ports', 'healthcheck'):
+            bff.pop(prop, None)
+        bff.update(network_mode='none', restart='no')
+        bff['environment'] = {k: v for k, v in bff['environment'].items()
+                              if k.startswith('EmailDispatch__') or k in
+                              ('ASPNETCORE_ENVIRONMENT', 'QaProvisioning__AcceptancePublicKey',
+                               'QaProvisioning__AuthorizationDirectory')}
+        generation = str(uuid.uuid4())
+        self.phase('stop', pause_generation=generation)
+        private_write(self.control, json.dumps(dict(state='Paused', generation=generation)).encode())
+        try:
+            if self.service_ids('bff'):
+                c = self.container()
+                self.compose('stop', '-t', '30', 'bff', timeout=45)
+                require(not self.inspect_container(c['Id'])['State']['Running'], 'server-still-running')
+            self.phase('cli')
+            self.compose('run', '-d', '--no-deps', '--pull', 'never', '--label',
+                         'finance-control.qa2-operation=' + prefix, '--name', CLI,
+                         'bff', '--reconcile-qa2-email', str(plan.operation), config=json.dumps(config).encode())
+            identity = self.cli_id()
+            require(identity is not None and self.run(['wait', identity], timeout=60).strip() == b'0',
+                    'acceptance-proof-refused')
+        finally:
+            self.settle_cli()
 
     def validate_markers(self, plan):
         prefix = plan.operation.hex
@@ -443,10 +496,14 @@ class DockerRuntime:
             return
         c = self.inspect_container(identity)
         labels = c['Config']['Labels']
+        command = c['Config']['Cmd']
+        reconciliation = (self.recovery is not None and
+                          command == ['--reconcile-qa2-email', str(uuid.UUID(self.recovery['binding']['operation']))] and
+                          c['HostConfig'].get('NetworkMode') == 'none')
         require(labels.get('com.docker.compose.project') == self.p['project'] and
                 labels.get('com.docker.compose.oneoff', '').lower() == 'true' and
                 self.execution_identity(c) and
-                c['Image'] == self.image_ids['enabled'] and c['Config']['Cmd'] == ['--provision-qa2'] and
+                c['Image'] == self.image_ids['enabled'] and (command == ['--provision-qa2'] or reconciliation) and
                 c['HostConfig']['RestartPolicy']['Name'] in ('', 'no'),
                 'cli-identity')
         if self.recovery is not None:
@@ -532,7 +589,7 @@ def request(origin, path, correlation):
 
 
 def main():
-    require(sys.platform == 'linux' and os.geteuid() == 0 and sys.argv[1:] in ([], ['--recover']),
+    require(sys.platform == 'linux' and os.geteuid() == 0 and sys.argv[1:] in ([], ['--recover'], ['--reconcile']),
             'operator-identity')
     p = json.loads(protected(PROFILE))
     configs = {k: protected(PROFILE.parent / (k+'.json')) for k in ('prior', 'enabled', 'disabled')}
@@ -544,8 +601,8 @@ def main():
                 dt.datetime.fromisoformat(p['expires']))
     runtime = DockerRuntime(p, configs)
     signal.signal(signal.SIGTERM, lambda *_: interruption())
-    if sys.argv[1:] == ['--recover']:
-        return runtime.recover(plan, updater_lock(APP))
+    if sys.argv[1:] in (['--recover'], ['--reconcile']):
+        return runtime.recover(plan, updater_lock(APP), reconcile=sys.argv[1:] == ['--reconcile'])
     operate(runtime, plan, runtime.directory, updater_lock(APP), lambda: dt.datetime.now(dt.timezone.utc))
     return True
 
@@ -554,7 +611,7 @@ def interruption():
     raise Refused('operator-interrupted')
 
 
-PHASES = frozenset('preflight enable approval probe emit await close recover'.split())
+PHASES = frozenset('preflight enable approval probe emit await close recover reconcile'.split())
 REFUSALS = frozenset('''runtime-not-qualified schema-mismatch seeds-mismatch updater-busy
 recovery-required operation-already-used authorization-not-closed required-mount-mismatch
 image-provenance config-digest-mismatch active-bff-mismatch rendered-bff-mismatch
@@ -570,7 +627,8 @@ cli-still-owns-journal server-still-running server-restart-unproven server-not-r
 journal-return-unproven recovery-binding-mismatch recovery-marker-invalid
 recovery-marker-order recovery-topology recovery-path-mismatch recovery-image-mismatch
 recovery-network-mismatch recovery-schema-or-seed-pending foreign-control-state
-operator-interrupted orphan-qa2-state'''.split())
+operator-interrupted orphan-qa2-state acceptance-proof-unavailable acceptance-proof-refused
+acceptance-key-unconfigured reconciliation-not-revoked'''.split())
 REFUSALS |= {f'{action}-{detail}'
              for action in ('image-inspect', 'container-action', 'network-inspect', 'database-read',
                             'container-list', 'cli-wait', 'cli-stop', 'docker-action', 'compose-action',
@@ -600,6 +658,7 @@ if __name__ == '__main__':
     try:
         changed = main()
     except BaseException as error:
-        print(diagnostic(error, 'recover' if sys.argv[1:] == ['--recover'] else 'preflight'), file=sys.stderr)
+        print(diagnostic(error, {('--recover',): 'recover', ('--reconcile',): 'reconcile'}.get(
+            tuple(sys.argv[1:]), 'preflight')), file=sys.stderr)
         sys.exit(1)
     print('QA2: PASS; selective return verified' if changed else 'QA2: no pending recovery record')

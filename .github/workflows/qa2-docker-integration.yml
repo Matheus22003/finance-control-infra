@@ -15,9 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [normal, abrupt, abrupt-accepted, candidate-session]
+        scenario: [normal, abrupt, abrupt-accepted, acceptance-lost, candidate-session]
     env:
-      BFF_SHA: a7183d326e9fbe3c40a4fd4a3cdbf74fd124089b
+      BFF_SHA: 7f12b661428fe4db032cda9fdfe9f88c0dbfe56d
       PRIOR_SHA: e54b9d17f6f2652c1979080c3300697a5d9ce8b5
       COMPOSE_DISABLE_ENV_FILE: '1'
     steps:

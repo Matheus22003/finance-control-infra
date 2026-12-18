@@ -1,4 +1,5 @@
 """Disposable hosted-runner fixture. No mocked Docker calls or operator actions."""
+import base64
 import datetime as dt
 import email
 import email.policy
@@ -43,6 +44,8 @@ def smtp():
                         message += line[1:] if line.startswith(b'..') else line
                         if len(message) > 262144:
                             return
+                    if line != b'.\r\n':
+                        return
                     out = Path('/mail/accepted')
                     out.mkdir(exist_ok=True)
                     if Path('/mail/hold').exists():
@@ -56,6 +59,24 @@ def smtp():
                             if time.monotonic() >= deadline:
                                 return
                             time.sleep(0.05)
+                    if Path('/mail/lose-response').exists():
+                        ids = email.message_from_bytes(message, policy=email.policy.default).get_all('Message-ID', [])
+                        if len(ids) != 1 or not re.fullmatch(r'<fcqa2-[0-9a-f]{32}@finance-control\.invalid>', ids[0]):
+                            return
+                        event = dict(source='fixture-smtp-queue-v1', outcome='accepted',
+                                     queue_id=uuid.uuid4().hex, message_id=str(ids[0]))
+                        with (out / event['queue_id']).open('xb') as handle:
+                            handle.write(json.dumps(event).encode('ascii'))
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        fd = os.open(out, os.O_DIRECTORY)
+                        try:
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        Path('/mail/entered').touch()
+                        time.sleep(90)
+                        return
                     with (out / uuid.uuid4().hex).open('xb') as handle:
                         handle.write(message)
                     send(b'250 accepted locally')
@@ -79,6 +100,39 @@ def annotation(kind, message):
 def require(condition, label):
     if not condition:
         raise GateFailure(label)
+
+
+def witness_statement(evidence_dir, entries, operation):
+    """Fixture witness reads the sealed SMTP queue, never CLI output."""
+    events = list(evidence_dir.iterdir())
+    require(len(events) == len(entries) == 1 and events[0].is_file(), 'witness-not-unique')
+    raw = events[0].read_bytes()
+    event, entry = json.loads(raw), entries[0]
+    admission = uuid.UUID(entry['Id'])
+    correlation = 'fcqa2-' + admission.hex
+    require(entry['Kind'] == 'delivery' and entry['QaTransport'] == 'smtp' and
+            uuid.UUID(entry['Reference']) == operation and
+            event == dict(source='fixture-smtp-queue-v1', outcome='accepted', queue_id=events[0].name,
+                          message_id=f'<{correlation}@finance-control.invalid>') and
+            re.fullmatch('[0-9a-f]{32}', events[0].name), 'witness-correlation-mismatch')
+    return dict(Operation=str(operation), Admission=str(admission), Generation=str(uuid.UUID(entry['Generation'])),
+                Transport='smtp', Correlation=correlation, Outcome='accepted', EvidenceSha256=hashlib.sha256(raw).hexdigest())
+
+
+def signed_statement(key, proof):
+    statement = '\n'.join(('FC-QA2-ACCEPTANCE-V1', uuid.UUID(proof['Operation']).hex,
+        uuid.UUID(proof['Admission']).hex, proof['Generation'], proof['Transport'], proof['Correlation'],
+        proof['Outcome'], proof['EvidenceSha256'], '')).encode('ascii')
+    der = run('openssl', 'dgst', '-sha256', '-sign', str(key), data=statement, label='witness-signature')
+    require(len(der) >= 8 and der[0] == 0x30 and der[1] == len(der) - 2, 'witness-signature-format')
+    def scalar(start):
+        require(der[start] == 2 and 0 < der[start+1] <= 33, 'witness-signature-scalar')
+        end = start + 2 + der[start+1]
+        return int.from_bytes(der[start+2:end], 'big').to_bytes(32, 'big'), end
+    r, pos = scalar(2)
+    s, end = scalar(pos)
+    require(end == len(der), 'witness-signature-size')
+    return {**proof, 'Signature': base64.b64encode(r+s).decode('ascii')}
 
 
 def run(*args, data=None, timeout=100, accepted=(0,), label='fixture-command'):
@@ -276,6 +330,12 @@ def integrated(bff, prior, scenario):
     require(sys.platform == 'linux' and os.geteuid() == 0 and not PROFILE.exists() and not APP.exists(),
             'disposable-runner-only')
     work = Path(tempfile.mkdtemp(prefix='qa2-docker-'))
+    witness_key = work / 'fixture-witness.pem'
+    run('openssl', 'genpkey', '-algorithm', 'EC', '-pkeyopt', 'ec_paramgen_curve:P-256',
+        '-out', str(witness_key), label='fixture-witness-key')
+    witness_key.chmod(0o600)
+    public_key = base64.b64encode(run('openssl', 'pkey', '-in', str(witness_key), '-pubout',
+                                     '-outform', 'DER', label='fixture-witness-public-key')).decode('ascii')
     print('START local images and provenance', flush=True)
     refs = images(work, bff, prior)
     key, crt = cert('localhost', work)
@@ -327,7 +387,8 @@ def integrated(bff, prior, scenario):
             bff_service['volumes'].append(bind('approval', '/var/lib/finance-control-qa2'))
         if mode == 'enabled':
             bff_service['environment'].update(QaProvisioning__TargetEmail=target,
-                QaProvisioning__PublicBaseUrl=ORIGIN, QaProvisioning__AuthorizationDirectory='/var/lib/finance-control-qa2')
+                QaProvisioning__PublicBaseUrl=ORIGIN, QaProvisioning__AuthorizationDirectory='/var/lib/finance-control-qa2',
+                QaProvisioning__AcceptancePublicKey=public_key)
         config = {'services': {'bff': bff_service, **{n: {**svc, 'networks': ['sealed']} for n, svc in (
                     ('postgres', pg), ('edge', stub), ('finance-service', stub), ('debt-service', stub), ('mail', mail))}},
                   'networks': {'sealed': {'internal': True, 'ipam': {'config': [{'subnet': '172.29.240.0/24'}]}}}}
@@ -409,6 +470,8 @@ def integrated(bff, prior, scenario):
             (work / 'mail/hold').touch()
         elif scenario == 'abrupt-accepted':
             (work / 'mail/gated-accept').touch()
+        elif scenario == 'acceptance-lost':
+            (work / 'mail/lose-response').touch()
         (work / 'mail/accepted').mkdir(mode=0o700)
         print('START real operator preflight and correlated GET', flush=True)
         proc = call()
@@ -474,7 +537,7 @@ def integrated(bff, prior, scenario):
             proc.send_signal(signal.SIGKILL)
             proc.wait(timeout=10)
             require(proc.returncode == -signal.SIGKILL and (PROFILE / 'recovery.json').is_file(), 'abrupt-loss-not-observed')
-            if scenario == 'abrupt':
+            if scenario in ('abrupt', 'acceptance-lost'):
                 uncertain = 'operator phase=recover first=dispatch-delivery-uncertain close_failed=true'
                 operator('--recover', expected=uncertain)
                 operator('--recover', expected=uncertain)
@@ -486,6 +549,36 @@ def integrated(bff, prior, scenario):
             if scenario == 'abrupt':
                 require(not list((work / 'mail/accepted').iterdir()) and not marker('ready').exists() and
                         journal.read_bytes() == uncertain_journal, 'uncertain-delivery-evidence-changed')
+            elif scenario == 'acceptance-lost':
+                require(marker('revoked').is_file() and not marker('ready').exists() and
+                        journal.read_bytes() == uncertain_journal, 'lost-reply-not-contained')
+                session(account_password)
+                operator('--reconcile', expected='operator phase=reconcile first=acceptance-proof-unavailable close_failed=true')
+                statement = witness_statement(work / 'mail/accepted', json.loads(uncertain_journal)['Entries'], operation)
+                proof_path = marker('acceptance.json')
+                receipt = journal.parent / ('qa2-' + operation.hex + '.receipt.json')
+                def stage(statement):
+                    temp = proof_path.with_suffix('.tmp')
+                    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+                    with os.fdopen(fd, 'w') as handle:
+                        os.fchown(handle.fileno(), 0, UID)
+                        json.dump(signed_statement(witness_key, statement), handle)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    temp.rename(proof_path)
+                other = uuid.uuid4()
+                stage({**statement, 'Admission': str(other), 'Correlation': 'fcqa2-' + other.hex})
+                operator('--reconcile', expected='operator phase=reconcile first=acceptance-proof-refused close_failed=true')
+                require(not receipt.exists() and journal.read_bytes() == uncertain_journal, 'rejected-proof-mutated-journal')
+                stage(statement)
+                operator('--reconcile')
+                before_repeat = (receipt.read_bytes(), journal.read_bytes(), ids('bff'))
+                operator('--reconcile')
+                require(before_repeat == (receipt.read_bytes(), journal.read_bytes(), ids('bff')) and
+                        len(before_repeat[1]) == len(uncertain_journal) and not json.loads(before_repeat[1])['Entries'] and
+                        len(list((work / 'mail/accepted').iterdir())) == 1 and not marker('ready').exists(),
+                        'reconciliation-repeat-or-reissue')
+                annotation('notice', 'PASS one independent SMTP acceptance, lost reply, absent and foreign proof refused, signed reconciliation and no replay')
             else:
                 require(len(list((work / 'mail/accepted').iterdir())) == 1 and marker('ready').is_file() and
                         journal.read_bytes() == known_journal, 'known-outcome-replayed-or-changed')
@@ -508,12 +601,12 @@ def integrated(bff, prior, scenario):
             require(status['state'] == 'Pausing' and status['fault'] is None and
                     status['inFlight'] == 0 and status['unresolved'] > 0, 'dispatch-not-fail-closed')
             annotation('notice', 'PASS containment; delivery remains uncertain and dispatch blocked')
-        elif scenario == 'abrupt-accepted':
+        elif scenario in ('abrupt-accepted', 'acceptance-lost'):
             from qa2_runtime import loopback
             status = loopback(int(docker('inspect', '--format', '{{.State.Pid}}', ids('bff')[0].decode())))
             require(status['state'] == 'Running' and status['fault'] is None and
                     status['inFlight'] == status['unresolved'] == 0, 'known-dispatch-not-normalized')
-            annotation('notice', 'PASS known SMTP acceptance; two recoveries, no reissue, selective return and session')
+            annotation('notice', 'PASS dispatch Running without pending work, selective return and authenticated session')
     finally:
         if proc is not None and proc.poll() is None:
             proc.kill()

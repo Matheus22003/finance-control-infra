@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-BFF_REVISION = 'a7183d326e9fbe3c40a4fd4a3cdbf74fd124089b'
+BFF_REVISION = '7f12b661428fe4db032cda9fdfe9f88c0dbfe56d'
 
 
 class Refused(RuntimeError):
