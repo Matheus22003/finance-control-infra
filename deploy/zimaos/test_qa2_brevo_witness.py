@@ -1,12 +1,15 @@
 import datetime as dt
 import hashlib
+import json
+import urllib.parse
+import urllib.request
 import subprocess
 import sys
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from qa2_brevo_witness import Refused, attest
+from qa2_brevo_witness import Refused, attest, brevo_fetcher, verify
 
 
 class WitnessTests(unittest.TestCase):
@@ -28,6 +31,38 @@ class WitnessTests(unittest.TestCase):
 
     def check(self, fetch=None, key=b''):
         return attest(fetch or self.fetch, key, self.entry, self.start, self.end, self.end)
+
+    def test_real_get_request_serializes_single_tag_once(self):
+        calls = []
+
+        def intercept(request, *, timeout):
+            self.assertIsInstance(request, urllib.request.Request)
+            self.assertEqual(request.get_method(), 'GET')
+            self.assertIsNone(request.data)
+            self.assertEqual(timeout, 12)
+            url = urllib.parse.urlsplit(request.full_url)
+            self.assertEqual((url.scheme, url.netloc, url.path, url.fragment),
+                             ('https', 'api.brevo.com', '/v3/smtp/statistics/events', ''))
+            pairs = urllib.parse.parse_qsl(url.query, strict_parsing=True)
+            serialized = json.dumps([self.tag], separators=(',', ':'))
+            self.assertEqual([v for k, v in pairs if k == 'tags'], [serialized])
+            self.assertIn('tags=%5B%22' + self.tag + '%22%5D', url.query.split('&'))
+            params = dict(pairs)
+            self.assertEqual(set(params), {'tags', 'startDate', 'endDate', 'limit', 'offset', 'sort'})
+            self.assertEqual(params['limit'], '100')
+            calls.append((params['sort'], int(params['offset'])))
+            result = self.fetch({**params, 'tags': json.loads(params['tags'])[0],
+                                 'offset': int(params['offset'])})
+            response = MagicMock()
+            response.__enter__.return_value.status = 200
+            response.__enter__.return_value.read.return_value = json.dumps(result).encode('ascii')
+            return response
+
+        with patch.object(urllib.request.OpenerDirector, 'open', side_effect=intercept):
+            result = verify(brevo_fetcher('synthetic-key'), uuid.UUID(self.entry['Id']),
+                            self.start, self.end, self.end)
+        self.assertEqual(calls, [(order, offset) for order in ('asc', 'desc') for offset in range(3)])
+        self.assertEqual(len(result['events']), 2)
 
     def test_refuses_without_signing(self):
         original = self.rows

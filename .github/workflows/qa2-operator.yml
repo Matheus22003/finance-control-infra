@@ -5,6 +5,7 @@ on:
     paths:
       - 'deploy/zimaos/*qa2_operator.py'
       - 'deploy/zimaos/*qa2_runtime.py'
+      - 'deploy/zimaos/*qa2_brevo_witness.py'
       - '.github/workflows/qa2-operator.yml'
 permissions:
   contents: read

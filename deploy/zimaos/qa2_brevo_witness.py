@@ -115,6 +115,24 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def brevo_fetcher(token):
+    need(re.fullmatch(r'[!-~]+', token))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    def fetch(query):
+        # Brevo takes one query value containing a JSON array. Only urlencode
+        # escapes it; the response still carries a singular, exact tag.
+        params = {**query, 'tags': json.dumps([query['tags']], separators=(',', ':'))}
+        request = urllib.request.Request(URL + '?' + urllib.parse.urlencode(params),
+                                         headers={'api-key': token}, method='GET')
+        with opener.open(request, timeout=12) as response:
+            need(response.status == 200)
+            raw = response.read(262145)
+            need(len(raw) <= 262144)
+            return json.loads(raw)
+    return fetch
+
+
 def main():
     need(sys.platform == 'linux' and os.geteuid() != 0 and not sys.argv[1:])
     profile = json.loads(private_read(PROFILE, 4096))
@@ -122,17 +140,7 @@ def main():
     need(snapshot['Version'] == 1 and len(snapshot['Entries']) == 1)
     token = private_read(profile['api_key_file'], 4096).decode('ascii').strip()
     key = private_read(profile['signing_key_file'], 4096)
-    need(re.fullmatch(r'[!-~]+', token))
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
-                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-    def fetch(query):
-        request = urllib.request.Request(URL + '?' + urllib.parse.urlencode(query), headers={'api-key': token})
-        with opener.open(request, timeout=12) as response:
-            need(response.status == 200)
-            raw = response.read(262145)
-            need(len(raw) <= 262144)
-            return json.loads(raw)
-    evidence, proof = attest(fetch, key, snapshot['Entries'][0], utc(profile['start_utc']), utc(profile['end_utc']),
+    evidence, proof = attest(brevo_fetcher(token), key, snapshot['Entries'][0], utc(profile['start_utc']), utc(profile['end_utc']),
                              dt.datetime.now(dt.timezone.utc))
     # Witness-local output directory, not a mount in the BFF. Publish proof only after evidence fsync.
     out = Path(profile['output'])
