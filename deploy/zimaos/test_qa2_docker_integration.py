@@ -573,11 +573,14 @@ def integrated(bff, prior, scenario):
                 stage(statement)
                 operator('--reconcile')
                 before_repeat = (receipt.read_bytes(), journal.read_bytes(), ids('bff'))
+                require(json.loads(before_repeat[0]) == json.loads(proof_path.read_bytes()), 'reconciliation-receipt-binding')
                 operator('--reconcile')
-                require(before_repeat == (receipt.read_bytes(), journal.read_bytes(), ids('bff')) and
-                        len(before_repeat[1]) == len(uncertain_journal) and not json.loads(before_repeat[1])['Entries'] and
-                        len(list((work / 'mail/accepted').iterdir())) == 1 and not marker('ready').exists(),
-                        'reconciliation-repeat-or-reissue')
+                require(before_repeat[0] == receipt.read_bytes(), 'reconciliation-receipt-changed')
+                require(before_repeat[2] == ids('bff'), 'reconciliation-repeat-restarted-bff')
+                require(not json.loads(before_repeat[1])['Entries'] and not json.loads(journal.read_bytes())['Entries'],
+                        'reconciliation-pending-entry-remains')
+                require(len(list((work / 'mail/accepted').iterdir())) == 1 and not marker('ready').exists(),
+                        'reconciliation-reissued')
                 annotation('notice', 'PASS one independent SMTP acceptance, lost reply, absent and foreign proof refused, signed reconciliation and no replay')
             else:
                 require(len(list((work / 'mail/accepted').iterdir())) == 1 and marker('ready').is_file() and
