@@ -256,12 +256,17 @@ class DockerRuntime:
                 all((self.directory / (prefix + suffix)).is_file() for suffix in ('.spent', '.revoked')),
                 'reconciliation-not-revoked')
         proof = self.directory / (prefix + '.acceptance.json')
-        require(proof.is_file() and not proof.is_symlink() and 0 < proof.stat().st_size <= 4096,
+        rejection = self.journal.parent / ('qa2-' + prefix + '.rejection.json')
+        def bounded(path):
+            return path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 4096
+        rejected = bounded(rejection) and not os.path.lexists(proof) and not os.path.lexists(
+            self.directory / (prefix + '.ready'))
+        require(rejected or (bounded(proof) and not os.path.lexists(rejection)),
                 'acceptance-proof-unavailable')
         config = json.loads(self.configs['enabled'])
         bff = config['services']['bff']
         key = bff['environment'].get('QaProvisioning__AcceptancePublicKey')
-        require(isinstance(key, str) and re.fullmatch(r'[A-Za-z0-9+/]{100,180}={0,2}', key),
+        require(rejected or (isinstance(key, str) and re.fullmatch(r'[A-Za-z0-9+/]{100,180}={0,2}', key)),
                 'acceptance-key-unconfigured')
         for prop in ('networks', 'depends_on', 'ports', 'healthcheck'):
             bff.pop(prop, None)

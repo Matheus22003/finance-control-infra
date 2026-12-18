@@ -48,6 +48,14 @@ def smtp():
                         return
                     out = Path('/mail/accepted')
                     out.mkdir(exist_ok=True)
+                    if Path('/mail/reject').exists():
+                        ids = email.message_from_bytes(message, policy=email.policy.default).get_all('Message-ID', [])
+                        if len(ids) != 1:
+                            return
+                        with (Path('/mail') / ('rejected-' + uuid.uuid4().hex)).open('x') as handle:
+                            handle.write(str(ids[0]))
+                        send(b'554 rejected after DATA')
+                        continue
                     if Path('/mail/hold').exists():
                         Path('/mail/entered').touch()
                         time.sleep(90)
@@ -472,6 +480,8 @@ def integrated(bff, prior, scenario):
             (work / 'mail/gated-accept').touch()
         elif scenario == 'acceptance-lost':
             (work / 'mail/lose-response').touch()
+        elif scenario == 'definitive-rejection':
+            (work / 'mail/reject').touch()
         (work / 'mail/accepted').mkdir(mode=0o700)
         print('START real operator preflight and correlated GET', flush=True)
         proc = call()
@@ -508,6 +518,23 @@ def integrated(bff, prior, scenario):
             require(len(list((work / 'mail/accepted').iterdir())) == 1 and marker('ready').is_file(), 'normal-submission-preserved')
             require(sql('SELECT count(*) FROM "users" WHERE "EmailConfirmed" AND "Email"=\'qa2@example.com\';') == b'1', 'normal-consumed-in-postgresql')
             print('PASS exclusive journal handoff, single submission, claim and closure', flush=True)
+        elif scenario == 'definitive-rejection':
+            require(proc.wait(timeout=140) == 1 and operator_refusal(proc.stderr) ==
+                    'operator phase=emit first=cli-outcome-uncertain close_failed=false', 'rejection-false-success')
+            receipt_path = journal.parent / ('qa2-' + operation.hex + '.rejection.json')
+            receipt = json.loads(receipt_path.read_bytes())
+            rejected = list((work / 'mail').glob('rejected-*'))
+            require(len(rejected) == 1 and not list((work / 'mail/accepted').iterdir()) and
+                    receipt['Outcome'] == 'rejected' and receipt['Transport'] == 'smtp' and
+                    receipt['Status'] == 554 and receipt['Phase'] == 'MessageNotAccepted' and
+                    uuid.UUID(receipt['Operation']) == operation and
+                    receipt['Correlation'] == 'fcqa2-' + uuid.UUID(receipt['Admission']).hex and
+                    rejected[0].read_text() == f"<{receipt['Correlation']}@finance-control.invalid>" and
+                    marker('revoked').is_file() and not marker('ready').exists(), 'rejection-receipt-or-replay')
+            saved = receipt_path.read_bytes(), ids('bff')
+            operator('--reconcile')
+            require(saved == (receipt_path.read_bytes(), ids('bff')), 'rejection-repeat-changed-state')
+            annotation('notice', 'PASS one definitive SMTP rejection after DATA, revoked, receipt preserved, no false success')
         else:
             wait_operator(proc, work / 'mail/entered', 'cli-pending-timeout', 90)
             line = docker('ps', '--filter', 'name=^/' + CLI + '$', '--format', '{{.ID}}')
@@ -604,7 +631,7 @@ def integrated(bff, prior, scenario):
             require(status['state'] == 'Pausing' and status['fault'] is None and
                     status['inFlight'] == 0 and status['unresolved'] > 0, 'dispatch-not-fail-closed')
             annotation('notice', 'PASS containment; delivery remains uncertain and dispatch blocked')
-        elif scenario in ('abrupt-accepted', 'acceptance-lost'):
+        elif scenario in ('abrupt-accepted', 'acceptance-lost', 'definitive-rejection'):
             from qa2_runtime import loopback
             status = loopback(int(docker('inspect', '--format', '{{.State.Pid}}', ids('bff')[0].decode())))
             require(status['state'] == 'Running' and status['fault'] is None and

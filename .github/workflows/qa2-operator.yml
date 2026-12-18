@@ -16,5 +16,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: python3 -B -m unittest -v test_qa2_operator test_qa2_runtime
+      - run: python3 -B -m unittest -v test_qa2_operator test_qa2_runtime test_qa2_brevo_witness
         working-directory: deploy/zimaos

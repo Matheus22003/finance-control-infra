@@ -94,6 +94,23 @@ transport does not prove delivery to the inbox. Missing or ambiguous evidence
 means leave the operation pending. The actual production transport's ability
 to supply this evidence and custody of the witness key are target-only gates.
 
+For Brevo, run the fixed qa2_brevo_witness.py entry on a separate Linux witness
+host and account, never on the updater or BFF host. Its fixed profile is
+/etc/finance-control/qa2-witness/profile.json; the private profile keys are
+snapshot, api_key_file, signing_key_file, start_utc, end_utc and output.
+Use owner-only files, an owner-only output directory and a closed UTC window
+covering the admission. The snapshot must be an unmodified copy of the single
+pending journal entry. The witness fetches the official HTTPS report directly
+with no redirects, exhausts offsets in both sort orders, requires the exact tag
+in each event, one message ID and a delivered event, and refuses conflicts.
+Requests alone do not qualify. The signed output and its minimized evidence are
+separate files; stage only the signed output in the BFF approval directory.
+The historical Brevo read did not establish exact linkage, current transport,
+read authorization or independent key custody. The smallest future read-only
+check is to confirm the configured transport and witness permissions and inspect
+an existing independently tagged sample in its authenticated event feed; do not
+create an invitation just to qualify the feed.
+
 The independently held signing key must match the P-256 SPKI public key pinned
 in the protected enabled configuration as `QaProvisioning__AcceptancePublicKey`.
 Never place the private key or provider read credentials in the operator,
@@ -128,6 +145,12 @@ journal before resolving the single entry in the same file. The operator
 restores the prior BFF and original dispatch control, requiring Running with
 zero pending work before clearing recovery. Repeating after success is a
 no-op. No invocation sends mail or rearms approval.
+
+For a proven definitive rejection, the pinned BFF records a rejection receipt
+before resolving the entry. Do not fabricate a positive attestation. An
+interrupted close can use the same offline reconciliation action with the
+original rejection receipt, spent and revoked markers, and no ready marker or
+acceptance proof. A rejected invitation is never reported as a successful issue.
 
 In the dedicated Linux job, interrupt after stopping BFF, with the one-off
 present and after the prior BFF starts but before final persistence. Restore
