@@ -25,20 +25,43 @@ flowchart LR
     BFF --> AI[Mock or configured AI provider]
 ```
 
-Locally, the frontend reaches the BFF through `edge-network`; BFF and domain services share `services-network`. Each database has its own internal data network. Network isolation is not encryption or a substitute for protecting the Docker host.
+Locally, the frontend reaches the BFF through `edge-network`; BFF and domain services share `services-network`. Each database has its own internal data network. Network isolation is not encryption or a substitute for protecting the Docker host. Production currently keeps the three databases on the local ZimaOS host on PostgreSQL 17.12; Neon is preserved intact as a reserve only.
 
 ## Environments and capabilities
 
 | Environment | Source | Purpose and limits |
 |---|---|---|
-| Local development | [docker-compose.yml](docker-compose.yml) | Builds sibling repositories; runs three PostgreSQL instances and Mailpit. |
-| ZimaOS application | [compose.zimaos.yml](compose.zimaos.yml) | Configured application images and external database connections; optional `public` profile for zrok. |
-| Monitoring | [compose.observability.yml](compose.observability.yml) | Beszel, Docker socket proxy and Uptime Kuma; separate from the public application tunnel. |
+| Local development | [docker-compose.yml](docker-compose.yml) | Builds sibling repositories; runs three PostgreSQL 17.10 instances and Mailpit v1.27.4. |
+| ZimaOS application (checked-in Compose) | [compose.zimaos.yml](compose.zimaos.yml) | Configured application images, parameterized external database connection variables and optional `public` profile for zrok; it does not declare PostgreSQL containers. |
+| ZimaOS production (live state on 2026-12-18) | Local ZimaOS host; PostgreSQL containers are outside the checked-in `compose.zimaos.yml` | Runs at zero external hosting cost with three local PostgreSQL 17.12 databases (`fc_bff`, `fc_finance`, `fc_debt`), Neon intact only as a reserve, and the web client on Vercel. |
+| Monitoring | [compose.observability.yml](compose.observability.yml) | Beszel 0.18.8, Docker socket proxy 3.4.3-r0-ls90 (optional `agent` profile) and Uptime Kuma 2.3.2-slim-rootless; separate from the public application tunnel. |
 | Historical OCI alternative | [compose.oci.yml](compose.oci.yml), [Terraform](terraform/oci) | Retained deployment artifacts, not the current public hosting path. |
 
 The documented public path is **Vercel → zrok → Caddy → BFF**. The ZimaOS application Compose publishes no host ports. Monitoring has separate bind-address settings: their defaults do not guarantee LAN-only access. Review firewall and bind addresses before starting monitoring.
 
-The checked-in ZimaOS configuration currently takes external database connections. A local-database migration requires reviewed configuration, a restore rehearsal and explicit cutover approval. Support for databases in local Compose does not mean production migration is complete.
+### Current production state (2026-12-18)
+
+| Area | Verified state |
+|---|---|
+| Databases | Three local PostgreSQL 17.12 databases on ZimaOS: `fc_bff`, `fc_finance` and `fc_debt`. Port `5432` is not published on the host; database maintenance is performed as read-only SQL through `docker exec` inside the containers. |
+| Neon | Preserved intact as a reserve only; it is not the active production database. |
+| Web | Angular web application hosted on Vercel, using the public path Vercel → zrok → Caddy on ZimaOS → BFF. |
+| Mobile | Internal Android APK 1.0.1 (versionCode 6) validated on a physical device on 2026-12-18. iOS/APNs validation and store distribution remain pending or deferred. |
+| Cost | Zero external hosting cost for the current production path. |
+
+What the checked-in Compose does today: [compose.zimaos.yml](compose.zimaos.yml) keeps parameterized database connection variables (`BFF_DATABASE_CONNECTION_STRING`, `FINANCE_DATABASE_JDBC_URL`, `DEBT_DATABASE_CONNECTION_STRING`) and does not declare the three PostgreSQL containers. The live local databases run as separate containers on ZimaOS with those variables pointing to them. The earlier statement that production migration was still pending is historical; the migration is complete in the live environment.
+
+### Declared stack versions
+
+| Component | Version in this repository or verified runtime |
+|---|---|
+| Edge reverse proxy | Caddy `2.10.2-alpine` (`compose.zimaos.yml`, `compose.oci.yml`) |
+| Public tunnel | OpenZiti `zrok2` `2.0.4`, `unless-stopped` on `zrok-agent` (optional `public` profile) |
+| Local development databases | PostgreSQL `17.10-alpine3.23` (`docker-compose.yml`) |
+| ZimaOS production databases | PostgreSQL `17.12` (live containers, not declared in `compose.zimaos.yml`) |
+| Local mail catcher | Mailpit `v1.27.4` (`docker-compose.yml`) |
+| Monitoring | Beszel `0.18.8`, socket proxy `3.4.3-r0-ls90`, Uptime Kuma `2.3.2-slim-rootless` (`compose.observability.yml`) |
+| CI runtime | Node.js `26.4.0` (`.github/workflows/ci.yml`) |
 
 ## Quick start: local development
 
@@ -109,6 +132,15 @@ The frontend runner manages a separate Compose project and temporary data. Inspe
 - **Backups:** [backup.sh](deploy/zimaos/backup.sh) provides database dumps, volume archives, checksums, retention and a disposable restore procedure. Test the checked-in implementation against the actual source database and Docker networks. A restore flag alone does not prove every row matches; review the verifier and evidence.
 - **Durability:** backups on the same host/disk do not cover physical host loss. Independent copies and recovery-time/data-loss objectives require their own design and rehearsal. No high-availability, point-in-time recovery or zero-downtime guarantee is claimed.
 - **Administration:** [the Windows helper](tools/Invoke-ZimaOsFinanceControl.ps1) exposes predefined SSH operations. Access setup stores local credentials outside Git. Read each action before use: deployment, synchronization and backup actions can change the host or pause monitoring.
+
+### Confirmed behavior of the zrok tunnel (2026-12-18)
+
+In a controlled rehearsal on the live ZimaOS host, with all seven local production containers remaining up:
+
+- `restart: unless-stopped` automatically restarted the `zrok-agent` container after an abrupt internal process death (`kill -9` on PID 1 of the container): the container was running again in `0.272 s` with a new PID and `RestartCount=1`, and became healthy in `6.08 s`, without `docker start` or `docker restart`.
+- `docker kill --signal=SIGKILL` on the container is treated by Docker as a manual stop (`hasBeenManuallyStopped=true`); on this host it did not trigger automatic restart under `unless-stopped`, so recovery in that case required a manual `docker start`.
+- An abrupt `SIGKILL` leaves an orphaned public-share reservation in the zrok environment. The restarted container becomes healthy, but sharing fails with `409 shareConflict` until the old share is removed with `zrok2 delete share <share_id>` inside the container; the agent then recreates the share on its next automatic retry. In the rehearsal, the public HTTPS route returned `401` (expected without credentials) about `43.8 s` after the kill once the orphaned share was removed at `+4.6 s`.
+- A full physical host reboot or a `dockerd` restart was not exercised. With `LiveRestoreEnabled=false`, restarting the Docker daemon would briefly stop all containers; `systemd` plus `unless-stopped` is expected to recover them, but field verification remains pending a maintenance window.
 
 The previous README's detailed procedures are preserved in the [Portuguese operations reference](OPERATIONS.pt-BR.md). That guide is historical context, not confirmation that every procedure matches the current host. Cross-check scripts and the current release plan before execution.
 
