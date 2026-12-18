@@ -95,6 +95,13 @@ if ! flock -n 9; then
     exit 0
 fi
 
+# The flock is released on process death; the QA2 recovery record is not.
+if [ -e /etc/finance-control/qa2-operator/recovery.json ] ||
+   [ -L /etc/finance-control/qa2-operator/recovery.json ]; then
+    log 'deployment=skipped reason=qa2-recovery-required'
+    exit 0
+fi
+
 if [ ! -s "$environment_file" ] || [ ! -s "$compose_file" ]; then
     log 'deployment=failed reason=configuration-missing'
     exit 1
