@@ -2,7 +2,7 @@
 
 [English](README.md) | [Português (Brasil)](README.pt-BR.md)
 
-[![Integration CI](https://github.com/Matheus22003/finance-control-infra/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Matheus22003/finance-control-infra/actions/workflows/ci.yml)
+[![CI](https://github.com/Matheus22003/finance-control-infra/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Matheus22003/finance-control-infra/actions/workflows/ci.yml)
 
 **Run Finance Control locally and understand how its services are connected, deployed and operated.**
 
@@ -31,11 +31,11 @@ Locally, the frontend reaches the BFF through `edge-network`; BFF and domain ser
 
 | Environment | Source | Purpose and limits |
 |---|---|---|
-| Local development | [docker-compose.yml](docker-compose.yml) | Builds sibling repositories; runs three PostgreSQL 17.10 instances and Mailpit v1.27.4. |
-| ZimaOS application (checked-in Compose) | [compose.zimaos.yml](compose.zimaos.yml) | Configured application images, parameterized external database connection variables and optional `public` profile for zrok; it does not declare PostgreSQL containers. |
-| ZimaOS production (live state on 2026-12-18) | Local ZimaOS host; PostgreSQL containers are outside the checked-in `compose.zimaos.yml` | Runs at zero external hosting cost with three local PostgreSQL 17.12 databases (`fc_bff`, `fc_finance`, `fc_debt`), Neon intact only as a reserve, and the web client on Vercel. |
-| Monitoring | [compose.observability.yml](compose.observability.yml) | Beszel 0.18.8, Docker socket proxy 3.4.3-r0-ls90 (optional `agent` profile) and Uptime Kuma 2.3.2-slim-rootless; separate from the public application tunnel. |
-| Historical OCI alternative | [compose.oci.yml](compose.oci.yml), [Terraform](terraform/oci) | Retained deployment artifacts, not the current public hosting path. |
+| Local development | [docker-compose.yml](docker-compose.yml) | Builds sibling repos; three PostgreSQL instances and Mailpit. |
+| ZimaOS application (checked-in Compose) | [compose.zimaos.yml](compose.zimaos.yml) | Images; external DB vars; optional zrok `public`; no PostgreSQL. |
+| ZimaOS production (live state on 2026-12-18) | Local ZimaOS host; PostgreSQL containers are outside the checked-in `compose.zimaos.yml` | Zero-cost: three local databases, Neon reserve, web on Vercel. |
+| Monitoring | [compose.observability.yml](compose.observability.yml) | Beszel, socket proxy, Uptime Kuma; optional agent; separate tunnel. |
+| Historical OCI alternative | [compose.oci.yml](compose.oci.yml), [Terraform](terraform/oci) | Preserved artifacts; not the current public hosting path. |
 
 The documented public path is **Vercel → zrok → Caddy → BFF**. The ZimaOS application Compose publishes no host ports. Monitoring has separate bind-address settings: their defaults do not guarantee LAN-only access. Review firewall and bind addresses before starting monitoring.
 
@@ -149,10 +149,10 @@ The previous README's detailed procedures are preserved in the [Portuguese opera
 | Decision | Benefit | Cost or limit |
 |---|---|---|
 | BFF-first API | Central authentication and client-facing contracts. | Clients depend on BFF availability. |
-| Database per service | Explicit ownership and smaller data-access boundaries. | Separate migrations, backups and cross-service consistency work. |
-| Docker Compose | Inspectable local and single-host deployment. | A single host is not high availability. |
-| Outbound public tunnel | No application router port forwarding required. | Public access also depends on the tunnel and upstream proxy. |
-| Health-based image rollback | Automated response to failed starts. | Does not undo schema changes or replace functional smoke tests. |
+| Database per service | Explicit ownership and smaller data-access boundaries. | Separate migrations, backups, consistency. |
+| Docker Compose | Inspectable local and single-host deployment. | Single-host; no high availability. |
+| Outbound public tunnel | No application router port forwarding required. | Public access depends on tunnel and proxy. |
+| Health-based image rollback | Automated response to failed starts. | No schema rollback or functional smoke. |
 
 ## Project map
 
