@@ -2,7 +2,7 @@
 
 [English](README.md) | [Português (Brasil)](README.pt-BR.md)
 
-[![CI de integração](https://github.com/Matheus22003/finance-control-infra/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Matheus22003/finance-control-infra/actions/workflows/ci.yml)
+[![CI](https://github.com/Matheus22003/finance-control-infra/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Matheus22003/finance-control-infra/actions/workflows/ci.yml)
 
 **Execute o Finance Control localmente e entenda como seus serviços se conectam, são implantados e operados.**
 
@@ -31,11 +31,11 @@ Localmente, o frontend alcança o BFF por `edge-network`; BFF e serviços de dom
 
 | Ambiente | Fonte | Finalidade e limites |
 |---|---|---|
-| Desenvolvimento local | [docker-compose.yml](docker-compose.yml) | Constrói os repositórios vizinhos; executa três PostgreSQL 17.10 e Mailpit v1.27.4. |
-| Aplicação no ZimaOS (Compose versionado) | [compose.zimaos.yml](compose.zimaos.yml) | Imagens configuradas, variáveis parametrizadas de conexão externa de banco e profile `public` opcional para zrok; não declara containers PostgreSQL. |
-| Produção no ZimaOS (estado vivo em 18/12/2026) | Host local ZimaOS; containers PostgreSQL ficam fora do `compose.zimaos.yml` versionado | Opera a custo zero de hospedagem externa com três bancos PostgreSQL 17.12 locais (`fc_bff`, `fc_finance`, `fc_debt`), Neon intacto apenas como reserva e cliente web na Vercel. |
-| Monitoramento | [compose.observability.yml](compose.observability.yml) | Beszel 0.18.8, proxy do socket Docker 3.4.3-r0-ls90 (profile `agent` opcional) e Uptime Kuma 2.3.2-slim-rootless; separado do túnel público da aplicação. |
-| Alternativa histórica OCI | [compose.oci.yml](compose.oci.yml), [Terraform](terraform/oci) | Artefatos preservados, não o caminho público atual. |
+| Desenvolvimento local | [docker-compose.yml](docker-compose.yml) | Compila repositórios vizinhos; três PostgreSQL e Mailpit. |
+| Aplicação no ZimaOS (Compose versionado) | [compose.zimaos.yml](compose.zimaos.yml) | Imagens; DB externo parametrizado; `public` zrok opcional; sem PostgreSQL. |
+| Produção no ZimaOS (estado vivo em 18/12/2026) | Host local ZimaOS; containers PostgreSQL ficam fora do `compose.zimaos.yml` versionado | Custo zero: três bancos locais, Neon reserva e web na Vercel. |
+| Monitoramento | [compose.observability.yml](compose.observability.yml) | Beszel, proxy Docker, Uptime Kuma; agente opcional; túnel separado. |
+| Alternativa histórica OCI | [compose.oci.yml](compose.oci.yml), [Terraform](terraform/oci) | Artefatos preservados; não é o caminho público atual. |
 
 O caminho público documentado é **Vercel → zrok → Caddy → BFF**. O Compose da aplicação no ZimaOS não publica portas do host. O monitoramento possui configuração separada de endereço de escuta: seus padrões não garantem acesso somente pela LAN. Revise firewall e endereços antes de iniciar o monitoramento.
 
@@ -149,10 +149,10 @@ Os procedimentos detalhados do README anterior estão preservados na [referênci
 | Decisão | Benefício | Custo ou limite |
 |---|---|---|
 | API BFF-first | Autenticação e contratos dos clientes centralizados. | Clientes dependem da disponibilidade do BFF. |
-| Banco por serviço | Propriedade explícita e menor alcance de acesso aos dados. | Migrações, backups e consistência entre serviços separados. |
-| Docker Compose | Ambiente local e implantação de host único inspecionáveis. | Um host único não é alta disponibilidade. |
-| Túnel público de saída | Não exige redirecionar portas da aplicação no roteador. | O acesso público também depende do túnel e do proxy anterior. |
-| Reversão de imagens por saúde | Resposta automatizada a falhas de inicialização. | Não desfaz schema nem substitui smoke funcional. |
+| Banco por serviço | Propriedade explícita e menor alcance de acesso aos dados. | Migrações, backups e consistência separados. |
+| Docker Compose | Ambiente local e implantação de host único inspecionáveis. | Host único; sem alta disponibilidade. |
+| Túnel público de saída | Não exige redirecionar portas da aplicação no roteador. | Acesso público depende do túnel e do proxy. |
+| Reversão de imagens por saúde | Resposta automatizada a falhas de inicialização. | Não reverte schema nem substitui smoke. |
 
 ## Mapa do projeto
 
