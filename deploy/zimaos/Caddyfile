@@ -18,7 +18,26 @@
 	# edge-network consegue encaminhar trafego publico para este listener.
 	@trusted_tunnel remote_ip private_ranges
 	handle @trusted_tunnel {
-		reverse_proxy bff:8080
+		# O zrok atesta o IP do cliente como penultimo elemento do
+		# X-Forwarded-For (o ultimo e a infraestrutura do zrok). Extraimos so o
+		# IP atestado e o repassamos como valor unico: valor forjado pelo
+		# cliente cai a esquerda e e descartado. Sem isso o BFF ve o IP do
+		# salto e o rate limit vira um balde so para todos.
+		@zrok_client header_regexp zrok_xff X-Forwarded-For "^(?:[^,]*,)*\s*([0-9a-fA-F:.]+)\s*,\s*[^,]+$"
+		handle @zrok_client {
+			reverse_proxy bff:8080 {
+				header_up X-Forwarded-For {re.zrok_xff.1}
+				header_up X-Forwarded-Proto https
+			}
+		}
+
+		# Fallback: sem par "cliente, infra" no X-Forwarded-For (requisicao
+		# local, smoke ou cliente sem repasse) mantem o comportamento anterior.
+		handle {
+			reverse_proxy bff:8080 {
+				header_up X-Forwarded-Proto https
+			}
+		}
 	}
 
 	handle {
