@@ -4,20 +4,12 @@
 }
 
 :8080 {
-	log {
-		output stdout
-		format json
-	}
+	route {
+		# Rotas internas do operador nunca saem pelo tunel publico. Este 404
+		# existe no edge de producao ha varias rodadas; agora esta versionado.
+		@internal path /internal/*
+		respond @internal 404
 
-	@health path /health
-	handle @health {
-		reverse_proxy bff:8080
-	}
-
-	# O edge nao publica portas no host. Somente o agente zrok conectado a
-	# edge-network consegue encaminhar trafego publico para este listener.
-	@trusted_tunnel remote_ip private_ranges
-	handle @trusted_tunnel {
 		# O zrok atesta o IP do cliente como penultimo elemento do
 		# X-Forwarded-For (o ultimo e a infraestrutura do zrok). Extraimos so o
 		# IP atestado e o repassamos como valor unico: valor forjado pelo
@@ -38,9 +30,5 @@
 				header_up X-Forwarded-Proto https
 			}
 		}
-	}
-
-	handle {
-		respond "Forbidden" 403
 	}
 }
